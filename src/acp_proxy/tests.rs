@@ -13,14 +13,14 @@ use super::*;
 /// every delete and lets everything else through.
 #[derive(Clone, Default)]
 struct Recorder {
-    snaps: Arc<Mutex<Vec<(String, String)>>>,
+    snaps: Arc<Mutex<Vec<String>>>,
     turns: Arc<Mutex<Vec<(Turn, String)>>>,
     gated: Arc<Mutex<Vec<GateQuery>>>,
 }
 
 impl Effects for Recorder {
     fn snapshot(&mut self, at: &WriteAt<'_>) {
-        self.snaps.lock().unwrap().push((at.path.to_string(), at.why.to_string()));
+        self.snaps.lock().unwrap().push(at.path.to_string());
     }
     fn log_turn(&mut self, turn: &Turn, stop_reason: &str) {
         self.turns.lock().unwrap().push((turn.clone(), stop_reason.to_string()));
@@ -36,7 +36,7 @@ impl Effects for Recorder {
 }
 
 fn snapped(r: &Recorder) -> Vec<String> {
-    r.snaps.lock().unwrap().iter().map(|(p, _)| p.clone()).collect()
+    r.snaps.lock().unwrap().clone()
 }
 
 fn line(v: Value) -> String {
@@ -77,7 +77,6 @@ fn an_edit_that_has_not_run_is_snapshotted_once_and_counted_for_the_turn() {
         "sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress","locations":[{"path":"/repo/src/a.rs"}]}}}));
     assert!(g.from_agent(&again).pass);
     assert_eq!(snapped(&r), vec!["/repo/src/a.rs"]);
-    assert!(r.snaps.lock().unwrap()[0].1.contains("fix the parser"), "the reason is what was asked");
 
     g.from_agent(&line(json!({"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}})));
     let turns = r.turns.lock().unwrap();
@@ -86,6 +85,32 @@ fn an_edit_that_has_not_run_is_snapshotted_once_and_counted_for_the_turn() {
     assert_eq!(turns[0].0.prompt, "fix the parser");
     assert_eq!(turns[0].0.cwd, "/repo");
     assert_eq!(turns[0].1, "end_turn");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_prompt_is_never_handed_to_aura_as_a_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    // A stand-in for the binary the proxy runs, recording how it was called.
+    let dir = tempfile::tempdir().unwrap();
+    let heard = dir.path().join("argv");
+    let exe = dir.path().join("aura");
+    std::fs::write(&exe, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n", heard.display())).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let root = dir.path().to_string_lossy().to_string();
+    let mut g = Guard::new(LiveEffects::new("test".into(), exe));
+    g.from_client(&line(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":root}})));
+    g.from_agent(&line(json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}})));
+    g.from_client(&line(json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s1",
+        "prompt":[{"type":"text","text":"fix it, the password is FAKE7731"}]}})));
+    g.from_agent(&tool_call("c1", "edit", "pending", &format!("{root}/a.rs")));
+    g.from_agent(&line(json!({"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}})));
+
+    let heard = std::fs::read_to_string(&heard).unwrap();
+    assert!(heard.contains("snapshot-file") && heard.contains("log-intent"), "{heard}");
+    assert!(!heard.contains("FAKE7731"), "{heard}");
+    assert!(!heard.lines().any(|arg| arg == "--why"), "{heard}");
 }
 
 #[test]

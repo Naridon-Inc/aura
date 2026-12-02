@@ -38,7 +38,7 @@ import {
   pickBranchPr,
   subscribePrList,
 } from "../../lib/prsCache";
-import { useDocumentVisibility } from "../../lib/useDocumentVisibility";
+import { periodFor, useAppActivity } from "../../lib/appActivity";
 import { UPDATE_PR_HINT, updatePrJobId } from "../../lib/worktreeActions";
 import { DetailsChecks } from "../ui/details-checks";
 import { isIncompatible, mergeQueueText, mergeQueueUrl } from "./branchSyncRows";
@@ -78,7 +78,8 @@ export function ChecksPanel({ repoRoot, conflictsCount }: Props) {
   const [tick, setTick] = useState(0);
   const chat = useGitChats(repoRoot);
   const guard = usePrGuardFailure(repoRoot);
-  const visible = useDocumentVisibility();
+  // Each poll runs git twice; slower behind another app, none while hidden.
+  const every = periodFor(useAppActivity(), POLL_MS);
 
   useEffect(() => {
     if (!repoRoot) return;
@@ -99,16 +100,14 @@ export function ChecksPanel({ repoRoot, conflictsCount }: Props) {
         setReadErr(String(e).replace(/^Error:\s*/i, "").split("\n")[0]);
       }
     }
+    if (every === null) return;
     void poll();
-    if (!visible) return () => {
-      cancelled = true;
-    };
-    const id = window.setInterval(poll, POLL_MS);
+    const id = window.setInterval(poll, every);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [repoRoot, visible, tick]);
+  }, [repoRoot, every, tick]);
 
   useEffect(() => {
     let alive = true;

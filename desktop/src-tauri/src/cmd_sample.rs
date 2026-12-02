@@ -275,10 +275,13 @@ pub async fn seed_sample_project(app: AppHandle) -> Result<SeededSample, String>
         //    triggers by editing. Resolve the binary through the shared resolver so
         //    it still lands when the GUI PATH probe misses (honors $AURA_BIN and the
         //    `~/.cargo/bin/aura` fallback).
-        let _ = Command::new(crate::agent_event_listener::resolve_aura_bin())
-            .args(["capture-context", "--force"])
-            .current_dir(&dest)
-            .output();
+        let mut cmd = Command::new(crate::agent_event_listener::resolve_aura_bin());
+        cmd.args(["capture-context", "--force"]).current_dir(&dest);
+        let job = format!("capture:{}", dest.display());
+        let _ = crate::helper_budget::output(
+            cmd,
+            crate::helper_budget::Budget::heavy("First save point", job, &dest),
+        );
 
         Ok(result)
     })

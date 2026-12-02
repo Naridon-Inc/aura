@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +41,12 @@ pub struct PendingPrompt {
     pub tool_name: String,
     pub input: serde_json::Value,
     pub ts: i64,
+    /// The folder the agent is working in, when it said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Why Aura wants this one asked even though the tool was allowed before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -154,6 +160,12 @@ pub fn permission_list_pending(
     registry: State<'_, PermissionRegistry>,
 ) -> Vec<PendingPrompt> {
     registry.list_pending()
+}
+
+/// Take down a card whose asker has gone.
+pub fn close_prompt(app: &AppHandle, prompt_id: &str) {
+    app.state::<PermissionRegistry>().cancel_prompt(prompt_id);
+    let _ = app.emit("permission:closed", serde_json::json!({ "prompt_id": prompt_id }));
 }
 
 /// Push a new prompt into React. Called from the socket-server task

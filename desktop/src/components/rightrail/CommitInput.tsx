@@ -29,7 +29,7 @@ import {
   gitPush,
   gitSync,
 } from "../../lib/place/workApi";
-import { useDocumentVisibility } from "../../lib/useDocumentVisibility";
+import { periodFor, useAppActivity } from "../../lib/appActivity";
 import { usePanelActive } from "../../lib/panelActive";
 import { ShellNotice } from "../ui/shell-notice";
 import { Textarea } from "../ui/textarea";
@@ -85,7 +85,9 @@ export function CommitInput({
   // used to print an amber "unpublished" from it, on the first frame and
   // forever after a failed read.
   const [aheadRead, setAheadRead] = useState(false);
-  const visible = useDocumentVisibility();
+  // The radar runs the aura CLI and git: slower behind another app, not at
+  // all while the window is hidden.
+  const every = periodFor(useAppActivity(), POLL_MS);
   // Parked: the rail keeps this panel mounted behind another tab so a
   // half-typed message survives the trip. Mounted is not on screen, and a
   // panel nobody can see has no reason to keep asking git anything.
@@ -127,16 +129,16 @@ export function CommitInput({
       }
     }
     void tick();
-    if (!visible || !panelActive)
+    if (every === null || !panelActive)
       return () => {
         cancelled = true;
       };
-    const id = window.setInterval(tick, POLL_MS);
+    const id = window.setInterval(tick, every);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [repoRoot, visible, panelActive, refreshTick]);
+  }, [repoRoot, every, panelActive, refreshTick]);
 
   const canCommit = hasStagedChanges && msg.trim().length > 0;
   const isPending = pending !== null;

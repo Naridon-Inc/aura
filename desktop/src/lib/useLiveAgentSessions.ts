@@ -14,6 +14,7 @@
 
 import { useEffect, useState } from "react";
 import { api, type LiveAgentSession } from "./api";
+import { pollWhileShown } from "./appActivity";
 import { titleCaseName } from "@shared/textCase";
 
 const POLL_MS = 6000;
@@ -64,10 +65,11 @@ export function useLiveAgentSessions(active = true): LiveAgentSession[] {
     }
 
     void refresh();
-    const id = window.setInterval(refresh, POLL_MS);
+    // Slower behind another app, not at all while the window is hidden.
+    const stop = pollWhileShown(() => void refresh(), POLL_MS);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      stop();
     };
   }, [active]);
 
@@ -105,10 +107,11 @@ export function useLivePtySessionIds(active = true): ReadonlySet<string> {
     }
 
     void refresh();
-    const id = window.setInterval(refresh, POLL_MS);
+    // Slower behind another app, not at all while the window is hidden.
+    const stop = pollWhileShown(() => void refresh(), POLL_MS);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      stop();
     };
   }, [active]);
 

@@ -425,11 +425,15 @@ fn extract_defined_name(preview: &str) -> Option<String> {
 }
 
 fn try_aura_defs(cwd: &Path, name: &str) -> Option<Vec<SymbolHit>> {
-    let out = Command::new(crate::agent_event_listener::resolve_aura_bin())
-        .current_dir(cwd)
-        .args(["defs", "--json", name])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(crate::agent_event_listener::resolve_aura_bin());
+    cmd.current_dir(cwd).args(["defs", "--json", name]);
+    // Typing asks again per keystroke; the newest lookup replaces the last.
+    // A stopped or slow lookup falls through to grep, which is what the
+    // caller already does for "found nothing".
+    let job = format!("defs:{}", cwd.display());
+    let budget = crate::helper_budget::Budget::light("Symbol search", job, cwd)
+        .timeout(std::time::Duration::from_secs(8));
+    let out = crate::helper_budget::output(cmd, budget).ok()?;
     if !out.status.success() {
         return None;
     }

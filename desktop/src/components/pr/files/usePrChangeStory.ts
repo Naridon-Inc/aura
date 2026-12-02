@@ -44,6 +44,7 @@ export function usePrChangeStory(
     setStory(EMPTY_STORY);
     if (!repoRoot || !baseRef || !headRef) return;
     let alive = true;
+    const leave = new AbortController();
     void (async () => {
       const range = await resolvePrRange(repoRoot, baseRef, headRef);
       if (!alive || !range) return;
@@ -52,7 +53,7 @@ export function usePrChangeStory(
       // they click through the tree. Queues and returns; nothing awaits it.
       void api.prewarmChangeSummaries(repoRoot, range).catch(() => {});
       try {
-        const report = await fetchChangeNoteReport(repoRoot, range);
+        const report = await fetchChangeNoteReport(repoRoot, range, leave.signal);
         if (!alive) return;
         setStory({
           range,
@@ -66,6 +67,7 @@ export function usePrChangeStory(
     })();
     return () => {
       alive = false;
+      leave.abort();
     };
   }, [repoRoot, baseRef, headRef]);
   return story;

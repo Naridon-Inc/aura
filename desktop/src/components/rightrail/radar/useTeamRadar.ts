@@ -11,7 +11,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { api, type RadarCollision, type RadarEvent } from "../../../lib/api";
-import { useDocumentVisibility } from "../../../lib/useDocumentVisibility";
+import { periodFor, useAppActivity } from "../../../lib/appActivity";
 import { peekCache, writeCache } from "../../../lib/resourceCache";
 
 const POLL_MS = 6000;
@@ -69,7 +69,7 @@ export function useTeamRadar(repoRoot: string, enabled: boolean): TeamRadar {
   );
   const [showRipples, setShowRipples] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const visible = useDocumentVisibility();
+  const every = periodFor(useAppActivity(), POLL_MS);
 
   const refresh = useCallback(async () => {
     if (!enabled || !repoRoot) return;
@@ -104,10 +104,10 @@ export function useTeamRadar(repoRoot: string, enabled: boolean): TeamRadar {
   useEffect(() => {
     if (!enabled) return;
     void refresh();
-    if (!visible) return;
-    const id = window.setInterval(() => void refresh(), POLL_MS);
+    if (every === null) return;
+    const id = window.setInterval(() => void refresh(), every);
     return () => window.clearInterval(id);
-  }, [enabled, visible, refresh]);
+  }, [enabled, every, refresh]);
 
   return {
     events,

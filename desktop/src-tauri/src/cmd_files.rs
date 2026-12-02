@@ -1075,6 +1075,7 @@ pub async fn git_worktree_add(
                 eprintln!("[worktree] nested repository {} not copied: {detail}", o.rel_path);
             }
         }
+        crate::warm_start::warm_detached(&cwd, &target);
         Ok(worktree_path)
     })
     .await

@@ -172,17 +172,14 @@ fi
         let pre_push_script = format!(r#"
 # --- AURA SEMANTIC ENGINE ---
 # Auto-push semantic metadata (refs/notes/aura) alongside user push.
-# This keeps the Aura checkpoint branch synchronized with the remote.
+# The checkpoint branch is this machine's backup and is never pushed.
 REMOTE="$1"
 if git rev-parse --verify refs/notes/aura >/dev/null 2>&1; then
     git push "$REMOTE" refs/notes/aura:refs/notes/aura --no-verify --force-with-lease 2>/dev/null || true
 fi
-# Also sync the shadow checkpoint branch if it exists
-if git rev-parse --verify refs/heads/aura/checkpoints >/dev/null 2>&1; then
-    git push "$REMOTE" refs/heads/aura/checkpoints --no-verify --force-with-lease 2>/dev/null || true
-fi
 # ----------------------------
 "#);
+        Self::stop_pushing_checkpoint_branch(&pre_push_path)?;
         Self::append_hook_safely(&pre_push_path, &pre_push_script, "refs/notes/aura")?;
 
         // 4b. Intent-out. Separate block + marker for the same reason as 3c:
@@ -290,9 +287,54 @@ fi
         Ok(())
     }
 
+    /// Take the checkpoint-branch push out of a hook an older Aura wrote.
+    ///
+    /// `append_hook_safely` never revisits a block it already installed, so
+    /// fixing the template alone would leave every wired repo pushing it.
+    /// Only Aura's exact old lines go; an edited hook is left as it is.
+    fn stop_pushing_checkpoint_branch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let before = fs::read_to_string(path)?;
+        let after = without_checkpoint_push(&before);
+        if after != before {
+            fs::write(path, after)?;
+        }
+        Ok(())
+    }
+
     fn make_executable(path: &Path) -> Result<(), std::io::Error> {
         let mut perms = fs::metadata(path)?.permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms)
+    }
+}
+
+/// The lines older versions installed to push `aura/checkpoints`.
+const OLD_CHECKPOINT_PUSH: &str = r#"# Also sync the shadow checkpoint branch if it exists
+if git rev-parse --verify refs/heads/aura/checkpoints >/dev/null 2>&1; then
+    git push "$REMOTE" refs/heads/aura/checkpoints --no-verify --force-with-lease 2>/dev/null || true
+fi
+"#;
+
+fn without_checkpoint_push(hook: &str) -> String {
+    hook.replace(OLD_CHECKPOINT_PUSH, "")
+}
+
+#[cfg(test)]
+mod checkpoint_push_tests {
+    use super::{without_checkpoint_push, OLD_CHECKPOINT_PUSH};
+
+    #[test]
+    fn an_old_hook_stops_pushing_the_branch_and_keeps_every_other_line() {
+        let before = format!("#!/bin/sh\necho mine\n{OLD_CHECKPOINT_PUSH}echo after\n");
+        assert_eq!(without_checkpoint_push(&before), "#!/bin/sh\necho mine\necho after\n");
+    }
+
+    #[test]
+    fn a_hook_someone_edited_is_left_alone() {
+        let edited = OLD_CHECKPOINT_PUSH.replace("--force-with-lease", "--dry-run");
+        assert_eq!(without_checkpoint_push(&edited), edited);
     }
 }

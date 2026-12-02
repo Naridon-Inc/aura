@@ -124,12 +124,13 @@ export function ChangeNoteCard({
 
   useEffect(() => {
     let alive = true;
+    const leave = new AbortController();
     setState("loading");
     setNote(null);
     setReason(null);
     setStory(null);
     setOpen(false);
-    fetchChangeNoteReport(repoRoot, commit)
+    fetchChangeNoteReport(repoRoot, commit, leave.signal)
       .then((report) => {
         if (!alive) return;
         setNote(report.files.find((f) => f.file === path) ?? null);
@@ -147,6 +148,7 @@ export function ChangeNoteCard({
       });
     return () => {
       alive = false;
+      leave.abort();
     };
   }, [repoRoot, commit, path]);
 

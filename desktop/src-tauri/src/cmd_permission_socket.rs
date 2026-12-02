@@ -34,15 +34,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use uuid::Uuid;
 
 use crate::cli_bridge::{
     AskUserPayload, BridgeRegistry, PlanDecision, ProposePlanPayload,
 };
+use crate::agent_event_listener::{check_tool, ToolCheck};
 use crate::cmd_permission::{
-    emit_prompt, PendingPrompt, PermissionDecision, PermissionRegistry,
+    close_prompt, emit_prompt, PendingPrompt, PermissionDecision, PermissionRegistry,
+    PermissionResponse,
 };
 
 /// JSON envelope the shim writes. `prompt_id` is filled in by us — the
@@ -54,6 +56,9 @@ struct ShimRequest {
     tool_name: String,
     #[serde(default)]
     input: Value,
+    /// The shim's folder, which is the agent's.
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 /// The well-known path, tried first. macOS+Linux only — Tauri's Windows
@@ -200,15 +205,27 @@ async fn handle_connection(app: AppHandle, stream: UnixStream) -> Result<(), Str
 
     let registry: tauri::State<'_, PermissionRegistry> = app.state();
 
-    // Auto-allow short-circuit: prior AllowAlways decision means we
-    // never bother the user. The shim still needs a response shape.
+    // A remembered "allow for this session" skips the card, and never Aura's
+    // own check: it was a yes to the tool, not to whatever the tool does next.
+    let mut reason = None;
     if registry.is_auto_allowed(&req.channel, &req.tool_name) {
-        let resp = json!({
-            "behavior": "allow",
-            "updatedInput": req.input,
-        });
-        write_line(&mut writer_half, &resp).await?;
-        return Ok(());
+        let check = match req.cwd.as_deref().filter(|dir| !dir.is_empty()) {
+            Some(cwd) => check_tool(&req.channel, cwd, &req.tool_name, &req.input).await,
+            None => ToolCheck::Failed,
+        };
+        match remembered(check) {
+            Remembered::Allow => {
+                let resp = json!({ "behavior": "allow", "updatedInput": req.input });
+                write_line(&mut writer_half, &resp).await?;
+                return Ok(());
+            }
+            Remembered::Deny(message) => {
+                let resp = json!({ "behavior": "deny", "message": message });
+                write_line(&mut writer_half, &resp).await?;
+                return Ok(());
+            }
+            Remembered::Show(why) => reason = Some(why),
+        }
     }
 
     let prompt_id = format!("perm-{}", Uuid::new_v4());
@@ -222,15 +239,21 @@ async fn handle_connection(app: AppHandle, stream: UnixStream) -> Result<(), Str
         tool_name: req.tool_name.clone(),
         input: req.input.clone(),
         ts: now,
+        cwd: req.cwd.clone(),
+        reason,
     };
     let rx = registry.enqueue(meta.clone());
     emit_prompt(&app, &meta);
 
     // Wait for the user's click. Sender half lives in PermissionRegistry
     // until `permission_respond` removes the slot and resolves us.
-    let response = match rx.await {
-        Ok(r) => r,
-        Err(_) => {
+    let response = match wait_for_answer(rx, &mut reader).await {
+        Answer::Given(r) => r,
+        Answer::AskerGone => {
+            close_prompt(&app, &prompt_id);
+            return Ok(());
+        }
+        Answer::Dropped => {
             // Slot was dropped without a decision — treat as deny so
             // claude doesn't sit forever on a vanished prompt.
             let resp = json!({
@@ -254,6 +277,53 @@ async fn handle_connection(app: AppHandle, stream: UnixStream) -> Result<(), Str
     };
     write_line(&mut writer_half, &payload).await?;
     Ok(())
+}
+
+/// What a remembered allow comes to once Aura has looked at the call.
+#[derive(Debug, PartialEq)]
+enum Remembered {
+    Allow,
+    Deny(String),
+    Show(String),
+}
+
+fn remembered(check: ToolCheck) -> Remembered {
+    let or = |said: String, otherwise: &str| if said.is_empty() { otherwise.to_string() } else { said };
+    match check {
+        ToolCheck::NoObjection => Remembered::Allow,
+        ToolCheck::Deny(why) => Remembered::Deny(or(why, "Aura's safety check refused this call.")),
+        ToolCheck::Ask(why) => Remembered::Show(or(why, "Aura's safety check wants you to confirm this one.")),
+        ToolCheck::Failed => {
+            Remembered::Show("Aura couldn't check this one, so it is asking you.".to_string())
+        }
+    }
+}
+
+enum Answer {
+    Given(PermissionResponse),
+    Dropped,
+    AskerGone,
+}
+
+/// The person's answer, unless whoever asked hangs up first. The shim sends
+/// one line and keeps its end open, so end-of-file means it died: the turn
+/// was stopped, and Allow on that card would be a yes to nobody.
+async fn wait_for_answer<R>(
+    rx: tokio::sync::oneshot::Receiver<PermissionResponse>,
+    asker: &mut R,
+) -> Answer
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let hung_up = async {
+        let mut byte = [0u8; 1];
+        while matches!(asker.read(&mut byte).await, Ok(n) if n > 0) {}
+    };
+    tokio::select! {
+        biased;
+        answer = rx => answer.map(Answer::Given).unwrap_or(Answer::Dropped),
+        _ = hung_up => Answer::AskerGone,
+    }
 }
 
 async fn write_line<W>(w: &mut W, v: &Value) -> Result<(), String>
@@ -645,5 +715,38 @@ mod tests {
         });
         assert_eq!(response["action"], "revise");
         assert_eq!(response["feedback"], "Keep the public API stable");
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    #[test]
+    fn a_remembered_allow_never_outranks_aura() {
+        assert_eq!(remembered(ToolCheck::NoObjection), Remembered::Allow);
+        assert_eq!(remembered(ToolCheck::Deny("no".into())), Remembered::Deny("no".into()));
+        assert_eq!(remembered(ToolCheck::Ask("look".into())), Remembered::Show("look".into()));
+        assert!(matches!(remembered(ToolCheck::Failed), Remembered::Show(why) if !why.is_empty()));
+        assert!(matches!(remembered(ToolCheck::Ask(String::new())), Remembered::Show(why) if !why.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_card_closes_when_the_asker_hangs_up() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (read, _write) = ours.into_split();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        drop(theirs);
+        assert!(matches!(wait_for_answer(rx, &mut BufReader::new(read)).await, Answer::AskerGone));
+    }
+
+    #[tokio::test]
+    async fn an_answer_reaches_an_asker_who_is_still_waiting() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let (read, _write) = ours.into_split();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sent = PermissionResponse { decision: PermissionDecision::Deny, updated_input: None };
+        assert!(tx.send(sent).is_ok());
+        assert!(matches!(wait_for_answer(rx, &mut BufReader::new(read)).await, Answer::Given(_)));
     }
 }

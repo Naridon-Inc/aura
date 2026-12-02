@@ -14,6 +14,7 @@ import { cloudPokeApi, serverSentence, type PokeDto } from "../../lib/cloudPokeA
 import { cachePokes, pokesOn } from "../../lib/cloudTeamPrefs";
 import { cloudProblem } from "../../lib/cloudWorkspacesApi";
 import { isWindowFocused, notify, onNotificationTap } from "../../lib/notifications";
+import { noteSeen } from "../../lib/seenIds";
 import { toast } from "../../lib/toast";
 
 const TICK_MS = 4_000;
@@ -104,7 +105,7 @@ async function poll() {
     const rows = await cloudPokeApi.pokes();
     if (mine !== generation) return;
     const fresh = freshPokes(rows, seen, Date.now());
-    for (const p of rows) seen.add(p.id);
+    noteSeen(seen, rows.map((p) => p.id));
     // Oldest first, so a quick double poke reads in the order it was sent.
     for (const p of [...fresh].reverse()) await tell(p);
   } catch (e) {

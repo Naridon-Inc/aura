@@ -36,6 +36,8 @@ pub struct PtySession {
     pub master: Mutex<Box<dyn MasterPty + Send>>,
     pub child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     pub cwd: Option<String>,
+    /// The workspace the terminal was opened for, when the caller said.
+    pub repo_root: Option<String>,
     pub label: Option<String>,
     pub last_byte_ms: Arc<Mutex<u64>>,
 }
@@ -46,6 +48,8 @@ pub struct PtySession {
 /// daemon bytes as the same `pty:<id>` events the in-process path uses.
 pub struct DaemonPtySession {
     pub cwd: Option<String>,
+    /// The workspace the terminal was opened for, when the caller said.
+    pub repo_root: Option<String>,
     pub label: Option<String>,
     pub subscribe_handle: tokio::task::JoinHandle<()>,
     pub last_byte_ms: Arc<Mutex<u64>>,
@@ -91,6 +95,53 @@ impl PtyRegistry {
             .get(session_id)
             .map(|r| r.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Every plain terminal, for the Mac governor. Only agents started at
+    /// the prompt are governed, never the shell or what the person runs by
+    /// hand. A session that knows its workspace is placed there; one that
+    /// only knows the folder it opened in is placed by that folder.
+    pub(crate) fn governor_roots(&self) -> Vec<crate::mac_governor::SessionRoot> {
+        use crate::mac_governor::{Scope, SessionRoot};
+        fn place(repo_root: &Option<String>, cwd: &Option<String>) -> (String, bool) {
+            match (repo_root.as_deref().filter(|r| !r.is_empty()), cwd) {
+                (Some(root), _) => (root.to_string(), false),
+                (None, Some(cwd)) => (cwd.clone(), true),
+                (None, None) => (String::new(), true),
+            }
+        }
+        let mut out = Vec::new();
+        for (sid, s) in self.sessions.lock().unwrap().iter() {
+            let Some(pid) = s.child.try_lock().ok().and_then(|c| c.process_id()) else {
+                continue;
+            };
+            let (place, place_is_cwd) = place(&s.repo_root, &s.cwd);
+            out.push(SessionRoot {
+                id: sid.clone(),
+                agent: None,
+                place,
+                place_is_cwd,
+                pid: Some(pid),
+                in_daemon: false,
+                scope: Scope::AgentsInside,
+            });
+        }
+        for (sid, s) in self.daemon_sessions.lock().unwrap().iter() {
+            if s.subscribe_handle.is_finished() {
+                continue;
+            }
+            let (place, place_is_cwd) = place(&s.repo_root, &s.cwd);
+            out.push(SessionRoot {
+                id: sid.clone(),
+                agent: None,
+                place,
+                place_is_cwd,
+                pid: None,
+                in_daemon: true,
+                scope: Scope::AgentsInside,
+            });
+        }
+        out
     }
 
     /// Drop all per-session state for a closed/exited session so the

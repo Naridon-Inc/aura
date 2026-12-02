@@ -588,6 +588,53 @@ impl AgentPtyRegistry {
         out
     }
 
+    /// Every agent terminal, for the Mac governor: governed whole, since
+    /// the agent is the terminal's own child. `try_lock` on the child — a
+    /// session being closed is skipped this time rather than waited on.
+    /// Daemon-hosted sessions carry no pid here; the governor asks the
+    /// daemon for it.
+    pub(crate) fn governor_roots(&self) -> Vec<crate::mac_governor::SessionRoot> {
+        use crate::mac_governor::{Scope, SessionRoot};
+        let snapshot: Vec<(String, Arc<AgentPtySession>)> = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions
+                .iter()
+                .map(|(sid, s)| (sid.clone(), Arc::clone(s)))
+                .collect()
+        };
+        let mut out: Vec<SessionRoot> = snapshot
+            .into_iter()
+            .filter_map(|(sid, s)| {
+                let pid = s.child.try_lock().ok()?.process_id()?;
+                Some(SessionRoot {
+                    id: sid,
+                    agent: Some(s.agent_id.clone()),
+                    place: s.repo_root.clone(),
+                    place_is_cwd: false,
+                    pid: Some(pid),
+                    in_daemon: false,
+                    scope: Scope::Whole,
+                })
+            })
+            .collect();
+        let daemon = self.daemon_sessions.lock().unwrap();
+        out.extend(
+            daemon
+                .iter()
+                .filter(|(_, s)| !s.subscribe_handle.is_finished())
+                .map(|(sid, s)| SessionRoot {
+                    id: sid.clone(),
+                    agent: Some(s.agent_id.clone()),
+                    place: s.repo_root.clone(),
+                    place_is_cwd: false,
+                    pid: None,
+                    in_daemon: true,
+                    scope: Scope::Whole,
+                }),
+        );
+        out
+    }
+
     /// Kill every PTY child this registry owns. Called from the app's
     /// run-event hook on shutdown so coding-agent CLIs don't outlive the
     /// shell — without this the user's `claude` / `gemini` / `codex`

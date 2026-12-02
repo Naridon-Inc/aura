@@ -19,7 +19,7 @@ export function HudPage() {
   // Everything past Availability shapes a window that, with the HUD off,
   // cannot appear — the enable row says so itself: "⌃⌘A and the menu-bar
   // icon do nothing and the HUD stays hidden". The Show HUD button was
-  // already gated on this; the pet, the presentation and the sizes were not,
+  // already gated on this; the presentation and the sizes were not,
   // so the pane sat there taking settings for something that wasn't there.
   const off = !hud.enabled;
   return (
@@ -37,13 +37,6 @@ export function HudPage() {
           yet. Turn it on to shape it.
         </SettingsEmpty>
       )}
-      <Toggle
-        label="Desk pet"
-        hint="A little companion perches on the HUD and reacts to what your agents are doing. Reading while they think, working while they edit, a hop when a task finishes."
-        value={hud.pet}
-        onChange={(v) => setHudPref("pet", v)}
-        disabled={off}
-      />
       <Row
         label="Presentation"
         description="Capsule sits bottom-center · Sidebar docks right as a panel · Minimal drops the glass."

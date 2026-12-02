@@ -21,6 +21,7 @@ import {
   waitForAgentStream,
 } from "../../lib/agentStreamStore";
 import { readChatHistory } from "../../lib/chatHistory";
+import { PROMPT_SENT_TEXT } from "../../lib/sessionMeta";
 import { usePermissionPrompts, decidePrompt } from "../../lib/permissionStore";
 import { NormalizedTranscript } from "./normalized/NormalizedTranscript";
 import { ACP_PROMPT_TOOLS, AcpPrompt } from "./AcpPrompts";
@@ -112,7 +113,7 @@ export function StreamChatView({ tab }: { tab: AgentTab }) {
       setError("");
       // Native IDs are per chat; never use a workspace-wide “latest” resume.
       const resume = getResumeSession(channel) ?? tab.resumeSessionId ?? null;
-      await api.auraLogIntent(tab.repoRoot, text, tab.agentId, {
+      await api.auraLogIntent(tab.repoRoot, PROMPT_SENT_TEXT, tab.agentId, {
         files: [],
         source: "agent_prompt",
       });

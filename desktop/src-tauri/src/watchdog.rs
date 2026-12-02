@@ -78,7 +78,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -104,6 +104,27 @@ const WEDGE_AFTER: Duration = Duration::from_secs(60);
 /// look identical from in here, and in all three the main thread never had a
 /// chance to answer.
 const SUSPEND_SLIP: Duration = Duration::from_secs(20);
+
+/// While the main window is closed to the menu bar, the beat is sent this
+/// often instead. A hidden window is fed no events, so its main thread parks
+/// and the beat goes unanswered by design — at the visible pace that cost a
+/// main-thread wake every five seconds and a two-second `/usr/bin/sample` of
+/// the whole process every minute, for nobody.
+const HIDDEN_BEAT_EVERY: u32 = 6;
+
+/// How long a hidden window's main thread may stay silent before it is
+/// sampled. A real wedge still ends in recovery, a few minutes later than a
+/// visible one — nobody is waiting on a window they closed.
+const HIDDEN_WEDGE_AFTER: Duration = Duration::from_secs(300);
+
+/// Raised when the main window is closed to the menu bar, lowered when it is
+/// shown or focused again.
+static MAIN_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// The main window was hidden (`true`) or brought back (`false`).
+pub fn set_main_hidden(hidden: bool) {
+    MAIN_HIDDEN.store(hidden, Ordering::SeqCst);
+}
 
 /// Samples that must agree the main thread is blocked before the process
 /// ends over it. One sample catches a synchronous call that is merely slow —
@@ -140,9 +161,12 @@ fn watch(app: AppHandle<Wry>) {
     let mut history: VecDeque<BeatRecord> = VecDeque::with_capacity(BEAT_HISTORY);
     // Consecutive samples that found the main thread genuinely blocked.
     let mut strikes: u32 = 0;
+    // Ticks since the last beat was sent while hidden.
+    let mut hidden_ticks: u32 = 0;
 
     loop {
         std::thread::sleep(BEAT_INTERVAL);
+        let hidden = MAIN_HIDDEN.load(Ordering::SeqCst);
         let now = start.elapsed();
         let our_slip = now.saturating_sub(prev_tick);
         prev_tick = now;
@@ -156,7 +180,8 @@ fn watch(app: AppHandle<Wry>) {
             silent_ms: silent.as_millis() as u64,
         });
 
-        match assess(our_slip, silent) {
+        let wedge_after = if hidden { HIDDEN_WEDGE_AFTER } else { WEDGE_AFTER };
+        match assess(our_slip, silent, wedge_after) {
             Verdict::Suspended => {
                 // We were frozen too, so the main thread's silence proves
                 // nothing. Forgive it and start counting again.
@@ -200,6 +225,14 @@ fn watch(app: AppHandle<Wry>) {
             Verdict::Alive => strikes = 0,
         }
 
+        if hidden {
+            hidden_ticks += 1;
+            if hidden_ticks < HIDDEN_BEAT_EVERY {
+                continue;
+            }
+        }
+        hidden_ticks = 0;
+
         let stamp = Arc::clone(&last_beat);
         if app
             .run_on_main_thread(move || {
@@ -234,11 +267,11 @@ enum Verdict {
 /// Suspension is checked first and on purpose: after a laptop lid closes for an
 /// hour both numbers are enormous, and reading that as a wedge would relaunch
 /// the app on every wake.
-fn assess(our_slip: Duration, silent: Duration) -> Verdict {
+fn assess(our_slip: Duration, silent: Duration, wedge_after: Duration) -> Verdict {
     if our_slip > BEAT_INTERVAL + SUSPEND_SLIP {
         return Verdict::Suspended;
     }
-    if silent >= WEDGE_AFTER {
+    if silent >= wedge_after {
         return Verdict::Silent;
     }
     Verdict::Alive
@@ -621,7 +654,7 @@ mod tests {
     #[test]
     fn a_main_thread_that_answers_is_alive() {
         assert_eq!(
-            assess(BEAT_INTERVAL, Duration::from_millis(30)),
+            assess(BEAT_INTERVAL, Duration::from_millis(30), WEDGE_AFTER),
             Verdict::Alive
         );
     }
@@ -631,10 +664,10 @@ mod tests {
     #[test]
     fn a_slow_main_thread_is_given_the_whole_window() {
         assert_eq!(
-            assess(BEAT_INTERVAL, WEDGE_AFTER - Duration::from_secs(1)),
+            assess(BEAT_INTERVAL, WEDGE_AFTER - Duration::from_secs(1), WEDGE_AFTER),
             Verdict::Alive
         );
-        assert_eq!(assess(BEAT_INTERVAL, WEDGE_AFTER), Verdict::Silent);
+        assert_eq!(assess(BEAT_INTERVAL, WEDGE_AFTER, WEDGE_AFTER), Verdict::Silent);
     }
 
     // The case this guard exists for: the lid was shut for an hour. Both
@@ -644,7 +677,7 @@ mod tests {
     #[test]
     fn a_suspended_process_is_not_a_wedge() {
         let asleep = Duration::from_secs(3600);
-        assert_eq!(assess(asleep, asleep), Verdict::Suspended);
+        assert_eq!(assess(asleep, asleep, WEDGE_AFTER), Verdict::Suspended);
     }
 
     // …and the converse, which is what makes the guard safe to have: a real
@@ -653,7 +686,7 @@ mod tests {
     #[test]
     fn a_wedge_does_not_hide_behind_the_suspend_guard() {
         assert_eq!(
-            assess(BEAT_INTERVAL, Duration::from_secs(3600)),
+            assess(BEAT_INTERVAL, Duration::from_secs(3600), WEDGE_AFTER),
             Verdict::Silent
         );
     }
@@ -664,7 +697,7 @@ mod tests {
     #[test]
     fn ordinary_jitter_does_not_reset_the_baseline() {
         assert_eq!(
-            assess(BEAT_INTERVAL + Duration::from_secs(1), WEDGE_AFTER),
+            assess(BEAT_INTERVAL + Duration::from_secs(1), WEDGE_AFTER, WEDGE_AFTER),
             Verdict::Silent
         );
     }
@@ -681,14 +714,14 @@ mod tests {
             // couple of frames, loop on schedule.
             for busy_ms in [16u64, 120, 450, 900, 3_000] {
                 assert_eq!(
-                    assess(BEAT_INTERVAL, Duration::from_millis(busy_ms)),
+                    assess(BEAT_INTERVAL, Duration::from_millis(busy_ms), WEDGE_AFTER),
                     Verdict::Alive,
                     "an answering main thread mid-cycle must never be declared wedged"
                 );
             }
         }
         // …until it genuinely stops answering.
-        assert_eq!(assess(BEAT_INTERVAL, WEDGE_AFTER), Verdict::Silent);
+        assert_eq!(assess(BEAT_INTERVAL, WEDGE_AFTER, WEDGE_AFTER), Verdict::Silent);
     }
 
     // The regression this module was rewritten for. Between 2026-09-01 and
@@ -697,10 +730,23 @@ mod tests {
     // ordinary event pump with nothing blocking it. Silence reaching the
     // threshold must therefore reach the sample, and only a blocked sample may
     // reach `recover`.
+    /// A window closed to the menu bar parks its main thread by design; a
+    /// minute of that is not worth sampling the whole process over.
+    #[test]
+    fn a_hidden_window_is_given_longer_before_it_is_sampled() {
+        assert_eq!(assess(BEAT_INTERVAL, WEDGE_AFTER, HIDDEN_WEDGE_AFTER), Verdict::Alive);
+        assert_eq!(
+            assess(BEAT_INTERVAL, HIDDEN_WEDGE_AFTER, HIDDEN_WEDGE_AFTER),
+            Verdict::Silent
+        );
+        // A hidden beat still lands well inside the hidden threshold.
+        assert!(BEAT_INTERVAL * HIDDEN_BEAT_EVERY < HIDDEN_WEDGE_AFTER / 4);
+    }
+
     #[test]
     fn silence_alone_never_authorises_a_kill() {
-        assert_eq!(assess(BEAT_INTERVAL, WEDGE_AFTER), Verdict::Silent);
-        assert_ne!(assess(BEAT_INTERVAL, WEDGE_AFTER), Verdict::Alive);
+        assert_eq!(assess(BEAT_INTERVAL, WEDGE_AFTER, WEDGE_AFTER), Verdict::Silent);
+        assert_ne!(assess(BEAT_INTERVAL, WEDGE_AFTER, WEDGE_AFTER), Verdict::Alive);
 
         let parked = "    1353 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)\n\
                       + 1353 ReceiveNextEventCommon  (in HIToolbox) + 688\n\

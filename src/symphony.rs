@@ -286,6 +286,11 @@ fn create_workspace(config: &WorkflowConfig, issue: &LinearIssue) -> Result<Path
     match worktree_result {
         Ok(output) if output.status.success() => {
             eprintln!("  {} Created worktree for {}", "↳".dimmed(), issue.identifier);
+            // The repository's existing build folders, shared in before the
+            // after_create hook runs.
+            if let Some(line) = aura_env::warm(&repo_root, &workspace).line() {
+                eprintln!("  {} {}", "↳".dimmed(), line.dimmed());
+            }
         }
         _ => {
             // Fallback: if after_create hook is set, it likely handles cloning

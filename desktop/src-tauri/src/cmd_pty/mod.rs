@@ -208,6 +208,7 @@ pub async fn pty_open(
                     rid.to_string(),
                     DaemonPtySession {
                         cwd: cwd.clone(),
+                        repo_root: repo_root.clone(),
                         label: label.clone(),
                         subscribe_handle: handle,
                         last_byte_ms,
@@ -266,6 +267,7 @@ pub async fn pty_open(
             sid.clone(),
             DaemonPtySession {
                 cwd,
+                repo_root: repo_root.clone(),
                 label,
                 subscribe_handle: handle,
                 last_byte_ms,
@@ -380,6 +382,7 @@ pub async fn pty_open(
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
             cwd: cwd.clone(),
+            repo_root: repo_root.clone(),
             label: label.clone(),
             last_byte_ms,
         },

@@ -54,6 +54,14 @@ function firstLine(text: string): string {
  *  check knew for months after the guard had stopped writing it. */
 const GUARD_STUB_TEXT = /\bedited \d+ file\(s\)\s*[—–-]\s*reason not captured yet\b/i;
 
+/** What the log holds when someone sends an agent a message. The log is
+ *  committed with the repo and can sync to the team, so it never holds the
+ *  message. The ending is the phrase both Rust readers take for "nobody said
+ *  why" (`intent_query.rs`, `recorded_reason.rs`). */
+export const PROMPT_SENT_TEXT = "Message sent to the agent; no reason was stated";
+
+const NO_REASON_TEXT = /\bno reason was stated(?: by the agent)?\.?$/i;
+
 /** True for a guard auto-stub by its intent *text* alone — either the current
  *  "<agent> edited N file(s) — reason not captured yet" or the legacy
  *  "[auto] … backfill pending". Used where only the prompt string is in hand
@@ -61,7 +69,9 @@ const GUARD_STUB_TEXT = /\bedited \d+ file\(s\)\s*[—–-]\s*reason not capture
  *  changeset), so it has to know every shape the guard has ever written. */
 export function isAutoStubText(intent: string): boolean {
   const text = (intent ?? "").trim();
-  return text.startsWith("[auto] ") || GUARD_STUB_TEXT.test(text);
+  return (
+    text.startsWith("[auto] ") || GUARD_STUB_TEXT.test(text) || NO_REASON_TEXT.test(text)
+  );
 }
 
 /** True for the guard's auto-generated placeholder intents — the
@@ -75,7 +85,9 @@ export function isAutoStub(row: IntentRow): boolean {
 // The guard resolves a reason from three places, best first, and stamps which
 // one it used on `changeset.source` (agent_mutation_guard.rs:504-525):
 //
-//   session_prompt   your own words, read out of the live session transcript
+//   session_prompt   a message came before the edit. Rows from older versions
+//                    copied it; new rows say no reason was stated, because the
+//                    log is committed and the words stay in the transcript
 //   brain_inferred   Aura's model, given the diff and asked to write the reason
 //   guard_auto_stub  nothing was available — "<agent> edited N file(s)"
 //

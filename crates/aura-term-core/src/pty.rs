@@ -80,9 +80,17 @@ pub struct PtyConfig<'a> {
 pub struct PtySession {
     events: Option<mpsc::Receiver<PtyEvent>>,
     writer: Arc<Mutex<File>>,
+    pid: u32,
 }
 
 impl PtySession {
+    /// The shell's pid. The child leads its own process session, so whatever
+    /// the user runs at this prompt is a descendant of it — which is how the
+    /// host finds an agent started here.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
         let mut guard = self
             .writer
@@ -146,6 +154,7 @@ pub fn spawn(cfg: PtyConfig<'_>) -> Result<PtySession> {
     let pty = tty::new(&options, cfg.size, 0)
         .map_err(|e| Error::Pty(format!("pty spawn: {e}")))?;
 
+    let pid = pty.child().id();
     let write_file = pty.file().try_clone().map_err(Error::Io)?;
     let read_file = pty.file().try_clone().map_err(Error::Io)?;
 
@@ -168,6 +177,7 @@ pub fn spawn(cfg: PtyConfig<'_>) -> Result<PtySession> {
     Ok(PtySession {
         events: Some(ev_rx),
         writer: Arc::new(Mutex::new(write_file)),
+        pid,
     })
 }
 

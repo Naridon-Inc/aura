@@ -2531,6 +2531,10 @@ export const api = {
   // instead of a per-commit one nobody asked for.
   auraChangeNote: (repoRoot: string, sha?: string) =>
     invoke<ChangeNoteReport>("aura_change_note", { repoRoot, sha }),
+  /** Stop the change note asked for with these arguments, running or
+   *  waiting. True when there was one to stop. */
+  auraChangeNoteCancel: (repoRoot: string, sha?: string) =>
+    invoke<boolean>("aura_change_note_cancel", { repoRoot, sha: sha ?? null }),
 
   /** Which `base...head` spelling this machine can resolve for a pull request
    *  — `origin/`-qualified, local, or mixed. Null when neither end is here (an
@@ -4131,6 +4135,15 @@ export const api = {
    *  signed out or the cloud is unreachable, which the caller must not confuse
    *  with an empty board. */
   cloudRunners: () => invoke<CloudRunner[]>("cloud_runners"),
+  /** Take a computer off the org's board. Its token stops working; one that
+   *  should come back joins again. */
+  cloudRunnerRemove: (id: string) => invoke<void>("cloud_runner_remove", { id }),
+  /** File a computer under one project (`null` takes it off): that project's
+   *  new workspaces go to it, and it answers that project alone. */
+  cloudRunnerFile: (id: string, repoId: string | null) => invoke<void>("cloud_runner_file", { id, repoId }),
+  /** Call a computer something else, for the whole organization. Its
+   *  project stays as it was. */
+  cloudRunnerRename: (id: string, name: string) => invoke<void>("cloud_runner_rename", { id, name }),
   /** Every machine this laptop knows how to reach, most recently used first.
    *  The runner board says which boxes are UP; this says which ones we have an
    *  address for. Both are needed to open a workspace on one — a registry row
@@ -5652,6 +5665,15 @@ export const api = {
   // it the backend answers for where managed copies live.
   resourceSnapshot: (root?: string | null) =>
     invoke<ResourceSnapshot>("resource_snapshot", { root: root ?? null }),
+  /** Stop one background helper. True when it was still there to stop. */
+  helperStop: (id: number) => invoke<boolean>("helper_stop", { id }),
+  /** Tell the Mac governor which workspaces this window shows; agents there
+   *  are never slowed, and any that were come back at once. */
+  governorSetFocus: (roots: string[]) => invoke<void>("governor_set_focus", { roots }),
+  /** "Run at full speed" for one slowed agent (`key`) or all (`null`); with
+   *  `on: false` and no key, let Aura slow them again. */
+  governorFullSpeed: (key: string | null, on: boolean) =>
+    invoke<void>("governor_full_speed", { key, on }),
 
   // Plugin host (W0.3) — thin façade over plugin_host::Registry. Drives
   // the Settings → Plugins surface and the future marketplace list.
@@ -6439,6 +6461,69 @@ export type ResourceSnapshot = {
   disk_total_bytes: number;
   /** The folder every agent's copy of a project lives in. Empty when unknown. */
   copies_root: string;
+  /** Background helpers Aura is holding to a time and memory limit, oldest
+   *  first. Older backends leave it out. */
+  helpers?: HelperJob[];
+  /** Whether the Mac is strained and what Aura slowed because of it. Older
+   *  backends leave it out. */
+  governor?: GovernorStatus;
+};
+
+/** The kernel's memory-pressure level. */
+export type MemoryPressure = "normal" | "warn" | "critical";
+
+/** Why the Mac counts as strained. */
+export type StrainCause = "memory" | "processor";
+
+/** The Mac governor's state, as the footer shows it. */
+export type GovernorStatus = {
+  /** False where Aura cannot slow anything (not a Mac). */
+  available: boolean;
+  memory: MemoryPressure;
+  /** Null while the Mac is calm. */
+  cause: StrainCause | null;
+  /** Agents Aura started that it slowed, by workspace. */
+  slowed: SlowedAgent[];
+  /** The person chose to run every agent at full speed. */
+  all_full_speed: boolean;
+  /** The biggest apps on the Mac, only while memory is critical. */
+  biggest: AppFootprint[];
+};
+
+/** One background agent Aura slowed. */
+export type SlowedAgent = {
+  /** What "Run at full speed" sends back (`governorFullSpeed`). */
+  key: string;
+  /** "Claude Code", "Codex". */
+  name: string;
+  /** The workspace's folder name. */
+  place: string;
+};
+
+/** One app on the Mac and the memory it uses, all its processes together. */
+export type AppFootprint = {
+  /** "Google Chrome", "Claude Code", "Virtual machine". */
+  name: string;
+  /** How many processes it is made of. */
+  count: number;
+  memory_mb: number;
+  /** A coding agent: its count is how many are running. */
+  agent: boolean;
+};
+
+/** One background helper, as the footer lists it. */
+export type HelperJob = {
+  /** What Stop sends back (`helperStop`). */
+  id: number;
+  /** In plain words: "Change note", "Review". */
+  what: string;
+  /** The folder it runs in, by name. */
+  place: string;
+  /** Seconds since it started, or since it began waiting. */
+  seconds: number;
+  memory_mb: number;
+  /** Still waiting for its turn. */
+  waiting: boolean;
 };
 
 // ── PR workspace (Stage 7A) ──────────────────────────────────────────
@@ -7620,6 +7705,8 @@ export type ManagerStreamDelta =
        *  with the enum's `kind` discriminator. */
       shape: QuestionShape;
     }
+  /** The session was stopped. A `done` always follows. */
+  | { kind: "stopped" }
   | { kind: "done" }
   | { kind: "error"; message: string };
 
@@ -7851,6 +7938,8 @@ export type CloudPlacement = {
 
 export type CloudRunner = {
   id: string;
+  /** The project it is filed under, when it answers only that one. */
+  repo_id?: string | null;
   /** Which org registered it. Rows are filtered to the org you are acting as
    *  before they reach here; kept so a panel can say whose board this is. */
   org_id?: string | null;
@@ -8794,8 +8883,6 @@ export type AppSettings = {
     sidebar_width: number;
     /** Sidebar panel content height in px (320–900). */
     sidebar_height: number;
-    /** Whether the desk-pet perches on the HUD pill and mirrors agent status. */
-    pet: boolean;
   };
   /** What a freshly-made copy of a project opens into. */
   workspace: {
@@ -10856,6 +10943,10 @@ export type PermissionPrompt = {
   tool_name: string;
   input: unknown;
   ts: number;
+  /** The folder the agent is working in, when it said. */
+  cwd?: string;
+  /** Set when Aura wants this one asked despite an earlier "allow for this session". */
+  reason?: string;
 };
 
 /** Image attachment for an outgoing user message. `data` is base64 with

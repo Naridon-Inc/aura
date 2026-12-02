@@ -32,6 +32,27 @@ fn aura_json(repo_root: &str, args: &[&str]) -> Result<serde_json::Value, String
         .current_dir(repo_root)
         .output()
         .map_err(|e| format!("could not run {bin}: {e}"))?;
+    read_json(args, out)
+}
+
+/// [`aura_json`] for a read-only check, inside a helper budget. Only checks go
+/// through here: stopping `restore-symbol` or `intent-contract amend` halfway
+/// could leave a file half-written, so those always run to the end.
+fn aura_json_checked(
+    repo_root: &str,
+    args: &[&str],
+    what: &'static str,
+) -> Result<serde_json::Value, String> {
+    let mut cmd = Command::new(resolve_aura_bin());
+    cmd.args(args).current_dir(repo_root);
+    let job = format!("{}:{repo_root}", args.first().copied().unwrap_or("aura"));
+    let cwd = std::path::Path::new(repo_root);
+    let out = crate::helper_budget::output(cmd, crate::helper_budget::Budget::heavy(what, job, cwd))
+        .map_err(|e| e.to_string())?;
+    read_json(args, out)
+}
+
+fn read_json(args: &[&str], out: std::process::Output) -> Result<serde_json::Value, String> {
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     if stdout.trim().is_empty() {
@@ -56,7 +77,7 @@ fn aura_json(repo_root: &str, args: &[&str]) -> Result<serde_json::Value, String
 #[tauri::command]
 pub async fn verify_intent_staged(repo_root: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        match aura_json(&repo_root, &["verify-intent", "--staged", "--json"]) {
+        match aura_json_checked(&repo_root, &["verify-intent", "--staged", "--json"], "Intent check") {
             Ok(v) => Ok(v),
             // The gate prints a bare `null` and exits 0 when no contract
             // exists; older builds printed nothing at all. Both mean the same

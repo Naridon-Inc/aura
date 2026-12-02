@@ -211,13 +211,18 @@ impl ScopeManifest {
     }
 }
 
-/// Cheap read of the currently STAGED checkpoint id (`.git/AURA_CTX.json`),
-/// if one exists — avoids a git-notes walk on hot fire-and-forget paths.
+/// Cheap read of the currently STAGED checkpoint id — the staged save point
+/// (`.git/AURA_SAVEPOINT.json`), or a whole checkpoint an older capture
+/// staged (`.git/AURA_CTX.json`) — if one exists. Avoids a git-notes walk on
+/// hot fire-and-forget paths.
+///
+/// Reads up to the `id` and stops. A whole staged checkpoint is the whole
+/// repository's graph — over a hundred megabytes on a large tree — and this
+/// runs on every logged intent; parsing all of it into a JSON tree to read
+/// one string was the single largest allocation on that path.
 fn staged_checkpoint_id(repo_root: &Path) -> Option<String> {
     let repo = git2::Repository::open(repo_root).ok()?;
-    let raw = fs::read_to_string(repo.path().join("AURA_CTX.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    v.get("id").and_then(|i| i.as_str()).map(str::to_string)
+    crate::checkpoint::CheckpointStore::staged_id_in(repo.path())
 }
 
 /// Where quarantined events go when the repo IS known but the scope is
@@ -547,5 +552,18 @@ mod tests {
         fs::write(repo.path().join("AURA_CTX.json"), "{\"id\":\"ckpt-42\"}").unwrap();
         let m = ScopeManifest::capture(dir.path(), "claude", None).unwrap();
         assert_eq!(m.checkpoint_id.as_deref(), Some("ckpt-42"));
+    }
+
+    #[test]
+    fn a_staged_save_point_names_its_id() {
+        let dir = scratch_repo();
+        let repo = git2::Repository::open(dir.path()).unwrap();
+        fs::write(
+            repo.path().join("AURA_SAVEPOINT.json"),
+            "{\"format\":\"aura.savepoint/1\",\"id\":\"ckpt-43\",\"ast_nodes\":[]}",
+        )
+        .unwrap();
+        let m = ScopeManifest::capture(dir.path(), "claude", None).unwrap();
+        assert_eq!(m.checkpoint_id.as_deref(), Some("ckpt-43"));
     }
 }

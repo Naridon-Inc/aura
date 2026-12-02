@@ -6,9 +6,10 @@
 //!
 //! The flow is: **load → build → BFS → classify → summarize**.
 //!   1. **load** — assemble the best semantic graph we can. Prefer the newest
-//!      checkpoint's `ast_nodes` (with the target file re-parsed from disk so
-//!      the caller picture is current); else a bounded worktree scan; else
-//!      nothing.
+//!      checkpoint's `ast_nodes`, if its note is small enough to read (with
+//!      the target file re-parsed from disk so the caller picture is current);
+//!      else a scan scoped to the files that can reach the change
+//!      ([`scoped`]); else a bounded worktree walk; else nothing.
 //!   2. **build** — feed the nodes to [`crate::callgraph::ReverseGraph`].
 //!   3. **BFS** — reverse-walk `callers_of_node` from each removed symbol's
 //!      definition, bounded by depth, node budget, and a wall-clock budget.
@@ -23,13 +24,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::callgraph::{CallerEdge, EdgeConfidence, ReverseGraph};
-use crate::checkpoint::CheckpointStore;
+use crate::checkpoint::{CappedCheckpoint, CheckpointStore};
 use crate::entrypoints::{self, EntryKind, EntryPoint};
 use crate::models::AstNode;
 use crate::parser::SemanticParser;
+
+pub(crate) mod scoped;
+use scoped::{scoped_scan, Coverage, SCOPED_MAX_FILES, SCOPED_SCAN_MS};
 
 // ---------------------------------------------------------------------------
 // Tunable budgets (kept private). Reverse-BFS over a large graph could run away
@@ -45,6 +49,11 @@ const VISIT_BUDGET: usize = 4000;
 const TIME_BUDGET_MS: u128 = 1200;
 /// Cap on files touched during the fallback worktree scan.
 const MAX_SCAN_FILES: usize = 1500;
+/// Wall-clock budget for one whole analysis — graph load plus every file's
+/// walk. Past it, the files not yet walked come back truncated with no callers
+/// rather than the command running on. A commit's change note should never be
+/// the slow part of looking at the commit.
+const ANALYSIS_DEADLINE_MS: u64 = 20_000;
 /// A checkpoint older than this is "stale" and drags confidence down.
 const STALE_SECS: u64 = 7 * 24 * 60 * 60; // 7 days
 /// A checkpoint younger than this is "fresh" and may earn High confidence.
@@ -169,28 +178,67 @@ pub struct FileImpact {
 
 /// Blast radius for several `(file, changed-symbols)` seeds in one pass, loading
 /// the semantic graph only once. Returns one [`FileImpact`] per input seed (same
-/// order) plus the graph provenance (`"checkpoint" | "worktree" | "none"`).
+/// order) plus the graph provenance (`"checkpoint" | "scoped" | "worktree" |
+/// "none"`).
 ///
 /// Used by `aura change-note`: it asks "who depends on the symbols this commit
 /// touched", per file, with zero AI tokens. Symbols absent from the graph (e.g.
 /// a just-added function not yet in a checkpoint) simply contribute no callers.
+///
+/// Bounded end to end: the graph comes from a size-capped checkpoint or a scan
+/// scoped to the changed symbols (never a whole-repo parse), the reverse graph
+/// is built once for all seeds, and the run stops at [`ANALYSIS_DEADLINE_MS`].
+/// Anything cut short is reported `truncated` — its counts are a floor.
 pub fn analyze_changes(
     repo_root: &Path,
     seeds: &[(String, Vec<String>)],
 ) -> (Vec<FileImpact>, String) {
+    analyze_changes_within(repo_root, seeds, Duration::from_millis(ANALYSIS_DEADLINE_MS))
+}
+
+/// [`analyze_changes`] with an explicit overall budget (tests drive it to zero).
+fn analyze_changes_within(
+    repo_root: &Path,
+    seeds: &[(String, Vec<String>)],
+    budget: Duration,
+) -> (Vec<FileImpact>, String) {
+    let deadline = Instant::now() + budget;
     let files: Vec<&str> = seeds.iter().map(|(f, _)| f.as_str()).collect();
-    let (nodes, source, _staleness) = load_graph_nodes_multi(repo_root, &files);
+    let symbols: Vec<&str> = seeds
+        .iter()
+        .flat_map(|(_, syms)| syms.iter().map(String::as_str))
+        .collect();
+    let loaded = load_graph(repo_root, &files, &symbols, deadline);
+    let source = loaded.source;
+    let coverage = loaded.coverage;
+    let graph = ReverseGraph::build_owned(loaded.nodes);
+
     let out = seeds
         .iter()
         .map(|(file, symbols)| {
-            let imp = build_impact_from_nodes(&nodes, file, symbols, repo_root);
+            if past(Some(deadline)) {
+                // Out of time before this file's walk began: say so rather
+                // than report "no callers", which would read as a leaf.
+                return FileImpact {
+                    file: file.clone(),
+                    direct_callers: Vec::new(),
+                    transitive_caller_count: 0,
+                    features: Vec::new(),
+                    leaf: false,
+                    truncated: true,
+                };
+            }
+            let imp = build_impact_from_graph(&graph, file, symbols, repo_root, Some(deadline));
+            let cut = coverage.cuts(symbols, !imp.direct_callers.is_empty());
             FileImpact {
                 file: file.clone(),
                 direct_callers: imp.direct_callers,
                 transitive_caller_count: imp.transitive_caller_count,
                 features: imp.features,
-                leaf: imp.leaf,
-                truncated: imp.truncated,
+                // "Nothing calls this" holds only if every file naming the
+                // file's symbols was read.
+                leaf: imp.leaf && !coverage.misses_any(symbols),
+                truncated: imp.truncated || cut,
             }
         })
         .collect();
@@ -199,20 +247,36 @@ pub fn analyze_changes(
 
 /// Analyze deleting `removed_symbols` from `file`. Never panics.
 ///
-/// Loads the best available semantic graph (checkpoint → worktree → none),
-/// merges in a fresh parse of `file`, then delegates the pure graph reasoning
-/// to [`build_impact_from_nodes`]. All I/O lives here; the reasoning is pure
-/// and unit-tested.
+/// Loads the best available semantic graph (size-capped checkpoint → scan
+/// scoped to the removed symbols → bounded worktree walk → none), with each
+/// seed file re-parsed from disk, then delegates the pure graph reasoning to
+/// [`build_impact_from_graph`]. All I/O lives here; the reasoning is pure and
+/// unit-tested.
 pub fn analyze_deletion(repo_root: &Path, file: &str, removed_symbols: &[String]) -> DeleteImpact {
-    let (nodes, graph_source, staleness) = load_graph_nodes(repo_root, file);
+    let deadline = Instant::now() + Duration::from_millis(ANALYSIS_DEADLINE_MS);
+    let symbols: Vec<&str> = removed_symbols.iter().map(String::as_str).collect();
+    let loaded = load_graph(repo_root, &[file], &symbols, deadline);
+    let (graph_source, staleness) = (loaded.source, loaded.staleness);
+    let coverage = loaded.coverage;
 
     if matches!(graph_source, GraphSource::None) {
         return unknown_impact("none", None);
     }
 
-    let mut impact = build_impact_from_nodes(&nodes, file, removed_symbols, repo_root);
+    let graph = ReverseGraph::build_owned(loaded.nodes);
+    let mut impact = build_impact_from_graph(&graph, file, removed_symbols, repo_root, Some(deadline));
     impact.graph_source = graph_source.as_str().to_string();
     impact.graph_staleness_secs = staleness;
+    if coverage.cuts(removed_symbols, !impact.direct_callers.is_empty()) {
+        impact.truncated = true;
+    }
+    if impact.leaf && coverage.misses_any(removed_symbols) {
+        // "Safe to delete" needs every file that names the symbol read. The
+        // scan stopped before that, so the honest verdict is "can't tell".
+        impact.leaf = false;
+        impact.severity = ImpactSeverity::Unknown;
+        impact.summary = UNKNOWN_SUMMARY.to_string();
+    }
 
     // Re-derive confidence now that we know the real source/staleness, since
     // the pure builder assumes a worktree-grade (Medium-capped) source.
@@ -225,6 +289,11 @@ pub fn analyze_deletion(repo_root: &Path, file: &str, removed_symbols: &[String]
         /* resolved */ !impact.leaf || matches!(impact.severity, ImpactSeverity::LeafSafe),
     );
     impact
+}
+
+/// True once `deadline` (if any) has passed.
+fn past(deadline: Option<Instant>) -> bool {
+    deadline.map(|d| Instant::now() >= d).unwrap_or(false)
 }
 
 /// Convert a [`DeleteImpact`] to JSON, falling back to `null` on the
@@ -241,6 +310,9 @@ pub fn to_json(impact: &DeleteImpact) -> serde_json::Value {
 #[derive(Debug, Clone, Copy)]
 enum GraphSource {
     Checkpoint,
+    /// Parsed on demand: the seed files plus the files that name the changed
+    /// symbols, hop by hop ([`scoped_scan`]).
+    Scoped,
     Worktree,
     None,
 }
@@ -249,6 +321,7 @@ impl GraphSource {
     fn as_str(self) -> &'static str {
         match self {
             GraphSource::Checkpoint => "checkpoint",
+            GraphSource::Scoped => "scoped",
             GraphSource::Worktree => "worktree",
             GraphSource::None => "none",
         }
@@ -264,58 +337,85 @@ const SOURCE_EXTS: &[&str] = &[
 /// Directories we never descend into during the worktree scan.
 const SKIP_DIRS: &[&str] = &["node_modules", "target", ".git", "dist", ".aura"];
 
-/// Best-effort load of the semantic graph nodes for analysis.
-///
-/// Returns `(nodes, source, staleness_secs)`. Never errors: on any failure it
-/// degrades to a worktree scan, then to an empty `None` graph.
-fn load_graph_nodes(repo_root: &Path, file: &str) -> (Vec<AstNode>, GraphSource, Option<u64>) {
-    // --- Attempt 1: newest checkpoint ---
-    if let Ok(repo) = git2::Repository::open(repo_root) {
-        if let Ok(Some(newest)) = CheckpointStore::latest_checkpoint(&repo) {
-            let staleness = newest.age_secs();
-            let mut nodes = newest.ast_nodes;
-            merge_current_file(&mut nodes, repo_root, file);
-            return (nodes, GraphSource::Checkpoint, Some(staleness));
-        }
-    }
-
-    // --- Attempt 2: bounded worktree scan ---
-    let scanned = scan_worktree(repo_root);
-    if !scanned.is_empty() {
-        return (scanned, GraphSource::Worktree, None);
-    }
-
-    // --- Attempt 3: nothing ---
-    (Vec::new(), GraphSource::None, None)
+/// The node set an analysis runs over, and how much of the repo it covers.
+struct LoadedGraph {
+    nodes: Vec<AstNode>,
+    source: GraphSource,
+    staleness: Option<u64>,
+    coverage: Coverage,
 }
 
-/// Multi-file variant of [`load_graph_nodes`] for `analyze_changes`: load the
-/// base graph once (newest checkpoint → bounded worktree scan → none), then
-/// refresh *every* seed file from disk so each one's caller picture is current.
-fn load_graph_nodes_multi(
+impl LoadedGraph {
+    fn complete(nodes: Vec<AstNode>, source: GraphSource, staleness: Option<u64>) -> Self {
+        LoadedGraph { nodes, source, staleness, coverage: Coverage::default() }
+    }
+}
+
+/// Best-effort load of the semantic graph for analysing `files`' `symbols`.
+/// Never errors; degrades step by step:
+///
+/// 1. the newest checkpoint, if its note fits
+///    [`CheckpointStore::GRAPH_NOTE_MAX_BYTES`], with every seed file re-parsed
+///    from disk so its caller picture is current;
+/// 2. a scan scoped to the seed symbols ([`scoped_scan`]) — what a repo whose
+///    checkpoint is too large to read, or that has none, gets instead of a
+///    whole-repo parse;
+/// 3. the bounded blind walk ([`scan_worktree`]) when `git grep` can't run;
+/// 4. nothing.
+fn load_graph(
     repo_root: &Path,
     files: &[&str],
-) -> (Vec<AstNode>, GraphSource, Option<u64>) {
-    // --- Attempt 1: newest checkpoint, with each seed file re-parsed ---
+    symbols: &[&str],
+    deadline: Instant,
+) -> LoadedGraph {
+    load_graph_capped(repo_root, files, symbols, deadline, CheckpointStore::GRAPH_NOTE_MAX_BYTES)
+}
+
+/// [`load_graph`] with the checkpoint size cap as a parameter, so tests can
+/// exercise the oversized-note path without writing 64 MiB.
+fn load_graph_capped(
+    repo_root: &Path,
+    files: &[&str],
+    symbols: &[&str],
+    deadline: Instant,
+    max_note_bytes: u64,
+) -> LoadedGraph {
+    // No symbol to ask about means every answer is "unknown" before any graph
+    // is consulted; reading one would be pure cost.
+    if symbols.iter().all(|s| s.trim().is_empty()) {
+        return LoadedGraph::complete(Vec::new(), GraphSource::None, None);
+    }
+
+    // --- Attempt 1: newest checkpoint, size-capped, seed files re-parsed ---
     if let Ok(repo) = git2::Repository::open(repo_root) {
-        if let Ok(Some(newest)) = CheckpointStore::latest_checkpoint(&repo) {
+        if let CappedCheckpoint::Loaded(newest) =
+            CheckpointStore::latest_checkpoint_capped(&repo, max_note_bytes)
+        {
             let staleness = newest.age_secs();
             let mut nodes = newest.ast_nodes;
             for file in files {
                 merge_current_file(&mut nodes, repo_root, file);
             }
-            return (nodes, GraphSource::Checkpoint, Some(staleness));
+            return LoadedGraph::complete(nodes, GraphSource::Checkpoint, Some(staleness));
         }
     }
 
-    // --- Attempt 2: bounded worktree scan (already current on disk) ---
-    let scanned = scan_worktree(repo_root);
-    if !scanned.is_empty() {
-        return (scanned, GraphSource::Worktree, None);
+    // --- Attempt 2: scan scoped to what changed ---
+    let scan_deadline = deadline.min(Instant::now() + Duration::from_millis(SCOPED_SCAN_MS));
+    if let Some(scoped) = scoped_scan(repo_root, files, symbols, scan_deadline, SCOPED_MAX_FILES) {
+        if !scoped.nodes.is_empty() {
+            return scoped;
+        }
     }
 
-    // --- Attempt 3: nothing ---
-    (Vec::new(), GraphSource::None, None)
+    // --- Attempt 3: bounded worktree walk (already current on disk) ---
+    let scanned = scan_worktree(repo_root);
+    if !scanned.is_empty() {
+        return LoadedGraph::complete(scanned, GraphSource::Worktree, None);
+    }
+
+    // --- Attempt 4: nothing ---
+    LoadedGraph::complete(Vec::new(), GraphSource::None, None)
 }
 
 /// Re-parse the on-disk `file` and splice it into `nodes`, replacing any nodes
@@ -436,6 +536,7 @@ fn scan_worktree(repo_root: &Path) -> Vec<AstNode> {
 /// directly. The returned `graph_source` is left as `"worktree"` and
 /// `graph_staleness_secs` as `None`; `analyze_deletion` overwrites both with the
 /// real provenance.
+#[cfg(test)]
 fn build_impact_from_nodes(
     nodes: &[AstNode],
     file: &str,
@@ -445,9 +546,25 @@ fn build_impact_from_nodes(
     if nodes.is_empty() || removed_symbols.is_empty() {
         return unknown_impact("worktree", None);
     }
+    build_impact_from_graph(&ReverseGraph::build(nodes), file, removed_symbols, repo_root, None)
+}
 
-    let graph = ReverseGraph::build(nodes);
-    if graph.is_empty() {
+/// [`build_impact_from_nodes`] over a graph that is already built.
+///
+/// Building the reverse graph is the expensive step — it indexes every node in
+/// the set — and it depends only on the node set, never on which file is being
+/// asked about. A change note asks about every file a commit touched, so it
+/// builds the graph once and walks it once per file here. `deadline` is the
+/// caller's overall clock; passing it marks the result truncated rather than
+/// letting one file's walk spend the time of the files after it.
+fn build_impact_from_graph(
+    graph: &ReverseGraph,
+    file: &str,
+    removed_symbols: &[String],
+    repo_root: &Path,
+    deadline: Option<Instant>,
+) -> DeleteImpact {
+    if removed_symbols.is_empty() || graph.is_empty() {
         return unknown_impact("worktree", None);
     }
 
@@ -511,6 +628,7 @@ fn build_impact_from_nodes(
             }
             if min_hops.len() >= VISIT_BUDGET
                 || start.elapsed().as_millis() > TIME_BUDGET_MS
+                || past(deadline)
             {
                 truncated = true;
                 break;
@@ -596,7 +714,7 @@ fn build_impact_from_nodes(
     // an unbounded explanation of it, and reported no ceiling had been hit.
     let classify_start = Instant::now();
     for (node_id, hops) in reached {
-        if classify_start.elapsed().as_millis() > TIME_BUDGET_MS {
+        if classify_start.elapsed().as_millis() > TIME_BUDGET_MS || past(deadline) {
             truncated = true;
             break;
         }
@@ -877,7 +995,7 @@ fn derive_confidence(
                 Confidence::Medium
             }
         }
-        GraphSource::Worktree => Confidence::Medium,
+        GraphSource::Scoped | GraphSource::Worktree => Confidence::Medium,
         GraphSource::None => Confidence::Low,
     };
 
@@ -1364,5 +1482,157 @@ mod tests {
         assert!(s.contains("At least 2 features"), "got: {s}");
         assert!(s.contains("**Sign In** (via `sign_in_cmd`)"), "got: {s}");
         assert!(s.contains("**Export** (via `export_handler`)"), "got: {s}");
+    }
+
+    // -- Bounded loading: scoped scan, size cap, one graph, deadline ---------
+
+    /// A committed git repo holding `files`, so `git grep` sees them as tracked.
+    pub(super) fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        for (path, body) in files {
+            let abs = dir.path().join(path);
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(&abs, body).unwrap();
+        }
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"].iter(), git2::IndexAddOption::FORCE, None).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("Aura Test", "test@aura.local").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "fixture", &tree, &[]).unwrap();
+        dir
+    }
+
+    /// core.computeTotal ← cart.cartSummary ← page.renderCheckoutPage, plus a
+    /// file that never mentions any of them and a vendored caller that must
+    /// stay unread.
+    pub(super) fn checkout_fixture() -> tempfile::TempDir {
+        committed_repo(&[
+            ("src/core.ts", "export function computeTotal(a: number) {\n  return a * 2;\n}\n"),
+            (
+                "src/cart.ts",
+                "import { computeTotal } from \"./core\";\n\
+                 export function cartSummary(n: number) {\n  return computeTotal(n) + 1;\n}\n",
+            ),
+            (
+                "src/page.ts",
+                "import { cartSummary } from \"./cart\";\n\
+                 export function renderCheckoutPage() {\n  return cartSummary(3);\n}\n",
+            ),
+            ("src/unrelated.ts", "export function formatDate(d: string) {\n  return d.trim();\n}\n"),
+            (
+                "node_modules/vendor/index.ts",
+                "export function vendoredCaller() {\n  return computeTotal(1);\n}\n",
+            ),
+        ])
+    }
+
+    pub(super) fn files_of(nodes: &[AstNode]) -> HashSet<String> {
+        nodes.iter().filter_map(|n| n.file_path.clone()).collect()
+    }
+
+    #[test]
+    fn a_change_note_without_a_checkpoint_finds_callers_through_the_scoped_scan() {
+        let dir = checkout_fixture();
+        let seeds = vec![("src/core.ts".to_string(), vec!["computeTotal".to_string()])];
+        let (impacts, source) = analyze_changes_within(dir.path(), &seeds, Duration::from_secs(30));
+
+        assert_eq!(source, "scoped");
+        let fi = &impacts[0];
+        let direct: Vec<&str> = fi.direct_callers.iter().map(|c| c.symbol.as_str()).collect();
+        assert!(direct.contains(&"cartSummary"), "direct callers: {direct:?}");
+        assert!(fi.transitive_caller_count >= 2, "two callers up the chain: {}", fi.transitive_caller_count);
+        assert!(!fi.leaf);
+        assert!(!fi.truncated, "nothing was cut short");
+    }
+
+    #[test]
+    fn an_oversized_checkpoint_is_not_read_and_the_scan_is_scoped_instead() {
+        let dir = checkout_fixture();
+        let repo = git2::Repository::open(dir.path()).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let cp: crate::checkpoint::CheckpointData = serde_json::from_value(serde_json::json!({
+            "id": "whole-repo",
+            "agent_id": "test",
+            "intent": "baseline",
+            "ast_nodes": [],
+            "timestamp": 1_800_000_000_000u64,
+        }))
+        .unwrap();
+        CheckpointStore::add_note(&repo, &head, &cp).unwrap();
+
+        let far = Instant::now() + Duration::from_secs(30);
+        let fits = load_graph_capped(dir.path(), &["src/core.ts"], &["computeTotal"], far, 1 << 20);
+        assert!(matches!(fits.source, GraphSource::Checkpoint), "a note under the cap is used");
+
+        let refused = load_graph_capped(dir.path(), &["src/core.ts"], &["computeTotal"], far, 16);
+        assert!(matches!(refused.source, GraphSource::Scoped), "an oversized note is skipped");
+        assert!(files_of(&refused.nodes).contains("src/cart.ts"));
+    }
+
+    #[test]
+    fn past_the_deadline_every_file_comes_back_truncated_not_leaf() {
+        let dir = checkout_fixture();
+        let seeds = vec![
+            ("src/core.ts".to_string(), vec!["computeTotal".to_string()]),
+            ("src/unrelated.ts".to_string(), vec!["formatDate".to_string()]),
+        ];
+        let (impacts, _) = analyze_changes_within(dir.path(), &seeds, Duration::ZERO);
+
+        assert_eq!(impacts.len(), 2);
+        for fi in &impacts {
+            assert!(fi.truncated, "{} must say its counts are a floor", fi.file);
+            assert!(!fi.leaf, "{} must not claim nothing calls it", fi.file);
+        }
+    }
+
+    #[test]
+    fn one_shared_graph_answers_each_file_exactly_as_a_graph_per_file_would() {
+        let mut caller_a = node("c_a", "useAlpha", "function_declaration", "src/ui.ts");
+        caller_a.dependencies.push(crate::models::DependencyUri { name: "alpha".into(), uri: None });
+        let mut caller_b = node("c_b", "useBeta", "function_declaration", "src/ui.ts");
+        caller_b.dependencies.push(crate::models::DependencyUri { name: "beta".into(), uri: None });
+        let mut top = node("c_top", "screen", "function_declaration", "src/screen.ts");
+        top.dependencies.push(crate::models::DependencyUri { name: "useAlpha".into(), uri: None });
+        let nodes = vec![
+            node("d_a", "alpha", "function_declaration", "src/a.ts"),
+            node("d_b", "beta", "function_declaration", "src/b.ts"),
+            caller_a,
+            caller_b,
+            top,
+        ];
+        let root = Path::new(".");
+        let shared = ReverseGraph::build(&nodes);
+        for (file, sym) in [("src/a.ts", "alpha"), ("src/b.ts", "beta")] {
+            let syms = vec![sym.to_string()];
+            let alone = build_impact_from_nodes(&nodes, file, &syms, root);
+            let once = build_impact_from_graph(&shared, file, &syms, root, None);
+            let names = |i: &DeleteImpact| i.direct_callers.iter().map(|c| c.symbol.clone()).collect::<Vec<_>>();
+            assert_eq!(names(&alone), names(&once), "{file}");
+            assert_eq!(alone.transitive_caller_count, once.transitive_caller_count, "{file}");
+            assert_eq!(alone.leaf, once.leaf, "{file}");
+        }
+        assert_eq!(
+            build_impact_from_graph(&shared, "src/a.ts", &["alpha".to_string()], root, None)
+                .transitive_caller_count,
+            2,
+            "alpha ← useAlpha ← screen",
+        );
+    }
+
+    #[test]
+    fn build_owned_is_the_same_graph_as_build() {
+        let mut caller = node("c", "caller", "function_declaration", "src/x.ts");
+        caller.dependencies.push(crate::models::DependencyUri { name: "target".into(), uri: None });
+        let nodes = vec![node("t", "target", "function_declaration", "src/y.ts"), caller];
+        let borrowed = ReverseGraph::build(&nodes);
+        let owned = ReverseGraph::build_owned(nodes.clone());
+        let id = borrowed.resolve_def("target", None).unwrap();
+        assert_eq!(owned.resolve_def("target", None).as_deref(), Some(id.as_str()));
+        assert_eq!(
+            borrowed.callers_of_node(&id).len(),
+            owned.callers_of_node(&id).len(),
+        );
     }
 }

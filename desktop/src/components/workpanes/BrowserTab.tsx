@@ -33,6 +33,7 @@ import {
   onBrowserState,
   type BrowserRect,
 } from "../../lib/browserEngine";
+import { pollWhileShown } from "../../lib/appActivity";
 import { isWithheld } from "../../lib/nativeSurfacePlacement";
 import {
   clearBrowserTabMeta,
@@ -156,11 +157,13 @@ export function BrowserTab({
     if (el) ro.observe(el);
     const onResize = () => reconcile();
     window.addEventListener("resize", onResize);
-    const iv = window.setInterval(reconcile, 400);
+    // Same pace while the window is shown (the page can still be seen behind
+    // another app), none while it is hidden.
+    const stop = pollWhileShown(reconcile, 400, { background: "same" });
     return () => {
       ro.disconnect();
       window.removeEventListener("resize", onResize);
-      window.clearInterval(iv);
+      stop();
     };
   }, [reconcile]);
 

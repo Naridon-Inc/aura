@@ -8,14 +8,9 @@
 // On mount we also call `permission_list_pending` once so a card that
 // fired before the listener attached still shows up.
 //
-// ⚠ NOTHING RENDERS THAT CARD TODAY. `usePermissionPrompts` and
-// `decidePrompt` have no callers anywhere in src/, so a pending prompt
-// arrives on the event topic and is never shown to anyone. This file is
-// kept — rather than swept with the other unreferenced modules — because
-// it is the working half of a safety surface, and the missing half is a
-// chat-side card, not a rewrite. Whoever picks that up: read a channel's
-// prompts with `usePermissionPrompts(channel)` and answer with
-// `decidePrompt(id, "allow" | "allow_always" | "deny")`.
+// `AgentGateHost` renders every channel's prompts as a docked card. A prompt
+// leaves the store when it is answered, or when the backend says whoever
+// asked has gone (`permission:closed`).
 
 import { useEffect, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -106,11 +101,8 @@ export function usePermissionPrompts(
   return STORE.pending.filter((p) => p.channel === channel);
 }
 
-/** Send the user's decision back. The card calls this on click — we
- *  optimistically remove the prompt so the UI flips immediately even
- *  before the backend acknowledges. If the invoke fails (rare; would
- *  mean the slot already vanished), we leave the optimistic state so
- *  the user isn't stuck staring at an unresponsive card. */
+/** Send the user's decision back. The prompt leaves only once the backend
+ *  has it; a failed send throws and leaves the card answerable. */
 export async function decidePrompt(
   promptId: string,
   decision: "allow" | "allow_always" | "deny",

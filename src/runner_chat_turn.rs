@@ -33,8 +33,9 @@ use crate::runner_chat::{At, Chat, Cloud};
 
 /// The longest the agent may work on one prompt.
 const AGENT_LIMIT: Duration = Duration::from_secs(45 * 60);
-/// The longest commit subject taken from a prompt.
-const SUBJECT_LIMIT: usize = 72;
+/// The subject of every commit a cloud chat delivers. Never the prompt: the
+/// commit is pushed, and anyone who can read the repo can read it.
+const SUBJECT: &str = "Work from a cloud chat";
 /// The longest workspace id a branch of its own is named after.
 const BRANCH_ID_LIMIT: usize = 64;
 
@@ -124,7 +125,7 @@ fn turn(bin: &Path, root: &Path, chat: &Chat, at: &mut At) -> Result<Said, Strin
         Some(note) => format!("{note}\n\n{e}"),
         None => e,
     })?;
-    if let Some(note) = deliver(bin, &tree, &branch, &chat.prompt.text) {
+    if let Some(note) = deliver(bin, &tree, &branch) {
         said.text.push_str("\n\n");
         said.text.push_str(&note);
     }
@@ -253,6 +254,9 @@ fn worktree(checkout: &Path, root: &Path, chat: &Chat, branch: &str) -> Result<P
     let path = tree.to_string_lossy().to_string();
     git(checkout, &["worktree", "add", "-B", branch, &path, &base])
         .map_err(|e| format!("Couldn't set up the workspace's branch {branch} on this computer: {e}"))?;
+    // A Mac computer shares the checkout's existing build in; elsewhere this
+    // does nothing and the first build starts from scratch, as before.
+    let _ = aura_env::warm(checkout, &tree);
     Ok(tree)
 }
 
@@ -352,25 +356,15 @@ fn last_line(s: &str) -> Option<String> {
     s.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
 }
 
-/// The commit subject a prompt gives.
-pub(crate) fn subject(prompt: &str) -> String {
-    let first = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Work from a cloud chat");
-    if first.chars().count() <= SUBJECT_LIMIT {
-        first.to_string()
-    } else {
-        format!("{}…", first.chars().take(SUBJECT_LIMIT - 1).collect::<String>())
-    }
-}
-
 /// Commit what the agent left and push the workspace's branch, as the member.
 /// `None` when there was nothing to deliver; otherwise one line for the answer.
-fn deliver(bin: &Path, tree: &Path, branch: &str, prompt: &str) -> Option<String> {
+fn deliver(bin: &Path, tree: &Path, branch: &str) -> Option<String> {
     let dirty = git(tree, &["status", "--porcelain"]).map(|s| !s.is_empty()).unwrap_or(false);
     if dirty {
-        let subject = subject(prompt);
-        // Recorded like any change on Aura, so the work says why it was made.
-        let _ = Command::new(bin).args(["log-intent", "--type", "FeatureAdd", &subject]).current_dir(tree).status();
-        if let Err(e) = git(tree, &["add", "-A"]).and_then(|_| git(tree, &["commit", "-m", &subject])) {
+        // Recorded like any change on Aura, saying plainly that nobody wrote a reason.
+        let intent = format!("{SUBJECT}; no reason was stated");
+        let _ = Command::new(bin).args(["log-intent", "--type", "FeatureAdd", &intent]).current_dir(tree).status();
+        if let Err(e) = git(tree, &["add", "-A"]).and_then(|_| git(tree, &["commit", "-m", SUBJECT])) {
             return Some(format!("The changes are still uncommitted on the computer: {e}"));
         }
     }
@@ -574,9 +568,11 @@ mod tests {
     }
 
     #[test]
-    fn a_subject_is_the_prompt_s_first_line_kept_short() {
-        assert_eq!(subject("\n  add a login page\nwith google"), "add a login page");
-        assert_eq!(subject(&"x".repeat(200)).chars().count(), SUBJECT_LIMIT);
+    fn what_is_committed_and_pushed_never_quotes_the_prompt() {
+        let src = include_str!("runner_chat_turn.rs");
+        let body = src.split("\nfn deliver(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(!body.contains("prompt"), "deliver must not be handed the prompt");
+        assert!(body.contains("\"-m\", SUBJECT"));
     }
 
     #[test]

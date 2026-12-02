@@ -467,6 +467,7 @@ mod tests {
 
     fn runner(id: &str, name: &str, author: Option<&str>) -> CloudRunner {
         CloudRunner {
+            repo_id: None,
             id: id.into(),
             org_id: Some("o1".into()),
             name: name.into(),

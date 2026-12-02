@@ -590,12 +590,18 @@ async fn changed_symbols(
     spec: &str,
 ) -> std::collections::HashMap<String, Vec<SymbolInput>> {
     let mut map = std::collections::HashMap::new();
-    let Ok(out) = Command::new(crate::agent_event_listener::resolve_aura_bin())
-        .args(["change-note", spec, "--json"])
-        .current_dir(repo_root)
-        .output()
-        .await
-    else {
+    let (root, spec) = (repo_root.to_string(), spec.to_string());
+    // Same job name as the change-note card's, so the two can't run the same
+    // whole-repo walk side by side: the later ask replaces the earlier one.
+    let ran = crate::blocking::run(move || {
+        let cwd = Path::new(&root);
+        let mut cmd = std::process::Command::new(crate::agent_event_listener::resolve_aura_bin());
+        cmd.args(["change-note", &spec, "--json"]).current_dir(cwd);
+        let job = crate::cmd_change_note::change_note_job(&root, &spec);
+        crate::helper_budget::output(cmd, crate::helper_budget::Budget::heavy("Change summary", job, cwd))
+    })
+    .await;
+    let Ok(out) = ran else {
         return map;
     };
     if !out.status.success() {

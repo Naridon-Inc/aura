@@ -36,6 +36,13 @@ pub struct ResourceSnapshot {
     /// that grows unwatched, and the one a "clean up" should open. Empty
     /// when HOME is unset.
     pub copies_root: String,
+    /// Background helpers Aura started and is holding to a budget, oldest
+    /// first, each with the Stop the footer offers. See `helper_budget`.
+    pub helpers: Vec<crate::helper_budget::Running>,
+    /// Whether the Mac is strained, which background agents Aura slowed
+    /// because of it, and — while memory is critical — the biggest apps on
+    /// the Mac. See `mac_governor`.
+    pub governor: crate::mac_governor::GovernorStatus,
 }
 
 #[derive(Serialize)]
@@ -97,24 +104,44 @@ pub async fn resource_snapshot(root: Option<String>) -> Result<ResourceSnapshot,
         sys.cpus().iter().map(|c| c.cpu_usage()).sum::<f32>() / sys.cpus().len() as f32
     };
 
-    // Pick out aura-family processes. We match on argv[0] basename so
-    // we catch the shell, the pty daemon, the mcp companion, and any
-    // spawned agent CLIs (claude, gemini, codex, cursor-agent).
+    // Pick out what Aura is running. The app's own processes are matched by
+    // name (the shell, the pty daemon, the mcp companion). The `aura` CLI and
+    // agent CLIs are counted only when Aura started them: the user's other
+    // terminals run the same `claude` and `aura`, and counting those made
+    // this readout blame Aura for memory it never used.
     let mut rows: Vec<ProcessRow> = Vec::new();
     let mut aura_total_kb: u64 = 0;
     let self_pid = std::process::id();
     let mut self_kb = 0u64;
+    let is_family = |name: &str| {
+        let lower = name.to_lowercase();
+        lower.starts_with("aura-") || lower.contains("aura_shell")
+    };
+    let started_by_aura = |pid: Pid| -> bool {
+        let mut cursor = sys.process(pid).and_then(|p| p.parent());
+        // Bounded walk: a pid cycle in a racy table can't spin forever.
+        for _ in 0..32 {
+            let Some(parent) = cursor else { return false };
+            if parent.as_u32() == self_pid {
+                return true;
+            }
+            let Some(pp) = sys.process(parent) else { return false };
+            if is_family(&pp.name().to_string_lossy()) {
+                return true;
+            }
+            cursor = pp.parent();
+        }
+        false
+    };
     for (pid, p) in sys.processes() {
         let name = p.name().to_string_lossy().to_string();
         let lower = name.to_lowercase();
         let is_self = pid.as_u32() == self_pid;
-        let is_aura = lower.starts_with("aura-")
-            || lower.contains("aura_shell")
-            || lower == "claude"
-            || lower == "gemini"
-            || lower == "codex"
-            || lower == "cursor-agent";
-        if !is_self && !is_aura {
+        let is_helper = matches!(
+            lower.as_str(),
+            "aura" | "claude" | "gemini" | "codex" | "cursor-agent"
+        ) && started_by_aura(*pid);
+        if !is_self && !is_family(&name) && !is_helper {
             continue;
         }
         let mem_kb = p.memory();
@@ -143,7 +170,16 @@ pub async fn resource_snapshot(root: Option<String>) -> Result<ResourceSnapshot,
         disk_free_bytes,
         disk_total_bytes,
         copies_root,
+        helpers: crate::helper_budget::running(),
+        governor: crate::mac_governor::status(),
     })
+}
+
+/// Stop one background helper the footer lists. Returns whether it was still
+/// there to stop.
+#[tauri::command]
+pub fn helper_stop(id: u64) -> bool {
+    crate::helper_budget::stop(id)
 }
 
 /// `(free, total)` in bytes for the volume holding `root`, or the managed

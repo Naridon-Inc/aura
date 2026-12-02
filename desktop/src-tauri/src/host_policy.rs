@@ -70,6 +70,8 @@ impl HostPolicy for TauriHostPolicy {
             tool_name: tool.to_string(),
             input: input.clone(),
             ts: chrono::Utc::now().timestamp(),
+            cwd: None,
+            reason: None,
         };
         let rx = registry.enqueue(prompt.clone());
         emit_prompt(&self.app, &prompt);
@@ -121,6 +123,8 @@ impl HostPolicy for TauriHostPolicy {
                 "detail": detail,
             }),
             ts: chrono::Utc::now().timestamp(),
+            cwd: None,
+            reason: None,
         };
         let registry = self.app.state::<PermissionRegistry>();
         let rx = registry.enqueue(prompt.clone());

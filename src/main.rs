@@ -9,9 +9,13 @@ mod cmd_commands;
 mod cmd_migrate;
 mod agent_integrations;
 mod checkpoint;
+mod checkpoint_stream;
+mod checkpoint_walk;
+mod savepoint;
 mod watcher;
 mod server;
 mod mcp;
+mod meaning_edit;
 mod arbitrator;
 mod task;
 mod manager_chat;
@@ -50,7 +54,6 @@ pub mod cloud_project;
 pub mod cloud_routine;
 pub mod cloud_section;
 mod ecosystem;
-mod lsp;
 mod gsd;
 mod pr;
 pub mod orchestrate;
@@ -77,6 +80,7 @@ mod cmd_plugin_marketplace;
 mod live_events;
 mod live_impacts;
 mod live_sync;
+mod team_zones;
 mod live_conflicts;
 mod agents;
 mod awareness;
@@ -143,6 +147,13 @@ mod rewind_search;
 // to guess at a name that means two things, and the way back out of a rewind.
 mod rewind_plan;
 mod function_history;
+mod function_body;
+mod memory_relief;
+mod hook_limits;
+mod hook_label;
+mod usage_ping;
+mod resident;
+mod checks;
 mod entrypoints;
 mod impact;
 mod change_note;
@@ -208,6 +219,7 @@ mod refs_sign;
 mod refs_quorum;
 mod merge_driver;
 mod text;
+mod text_policy;
 mod cmd_access;
 mod safety_snapshot;
 mod intent_alignment;
@@ -521,11 +533,13 @@ fn run_passive_update_check() {
         config.last_update_check = now;
         let _ = ConfigManager::save(&config);
         
-        // Spawn a background thread to check so we don't block the user
+        // Spawn a background thread to check so we don't block the user.
+        // On stderr: stdout is the command's answer, which hooks, `--json`
+        // and pipes read.
         thread::spawn(|| {
             if let Some(new_version) = check_for_updates() {
-                println!("\n{} A new version of Aura ({}) is available!", "ℹ️ ".blue().bold(), new_version.cyan());
-                println!("   Run {} to upgrade instantly.\n", "aura update".italic().bold());
+                eprintln!("\n{} A new version of Aura ({}) is available!", "ℹ️ ".blue().bold(), new_version.cyan());
+                eprintln!("   Run {} to upgrade instantly.\n", "aura update".italic().bold());
             }
         });
     }
@@ -2099,6 +2113,11 @@ enum Commands {
     /// allow/ask/deny gate verdict (JSON on STDOUT).
     #[command(name = "validate-tool")]
     ValidateTool,
+    /// After each edit, say which callers it broke and which tests fail.
+    Checks {
+        #[command(subcommand)]
+        sub: checks::ChecksCommand,
+    },
     /// Inspect the local block substrate (S0.3+ spike surface).
     Blocks {
         #[command(subcommand)]
@@ -3079,6 +3098,9 @@ enum IntentsAction {
     /// running this twice stores nothing the second time. Use it once
     /// after signing in to backfill everything logged before now —
     /// from then on `aura log-intent` pushes each row as it is written.
+    ///
+    /// Only rows whose text is marked safe to send go. Rows written by
+    /// older versions stay on this machine.
     Push {
         /// Print the machine-readable report instead of prose.
         #[arg(long)]
@@ -5203,7 +5225,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         git_remote_aura_helper::run(); // never returns
     }
 
+    // The commands hooks run on every tool call are answered by the resident
+    // when one is up, before anything here loads (see `resident`). When it is
+    // not, or cannot take this one, the command runs below exactly as before.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if resident::is_resident_invocation(&args) {
+        resident::server::run(); // never returns
+    }
+    if let Some(outcome) = resident::client::forward(&args) {
+        outcome.finish(); // never returns
+    }
+    // `aura mcp` lives for a whole agent session; restart it once with an
+    // allocator that hands freed memory back (see `memory_relief`).
+    memory_relief::start_lean(&args);
+
+    run_cli(args)
+}
+
+/// Everything `aura` does once argv is known: parse it and run the command.
+///
+/// The resident's per-request child calls this too, with the client's argv,
+/// so a forwarded command runs the very code an in-process one does.
+pub(crate) fn run_cli(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
     setup_crash_reporter();
+    // A command a hook launched gets a time limit and a memory ceiling.
+    hook_limits::arm(&args);
+    let hook_launched = hook_limits::plan_for(&args).is_some();
     // Parse against a *shaped* command: every non-primary subcommand is hidden
     // from the top-level `--help` listing so a first run shows ~10 commands.
     // Hidden commands still parse, keep their aliases, and remain in shell
@@ -5211,7 +5258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = {
         use clap::{CommandFactory, FromArgMatches};
         let shaped = cmd_commands::shape_help(Cli::command());
-        Cli::from_arg_matches(&shaped.get_matches()).unwrap_or_else(|e| e.exit())
+        Cli::from_arg_matches(&shaped.get_matches_from(args)).unwrap_or_else(|e| e.exit())
     };
 
     // Set accessible mode environment variable so all output respects it
@@ -5225,8 +5272,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // KILL SHOT FIX: Passive Update Detection
-    // Check for updates in the background once every 24 hours
-    run_passive_update_check();
+    // Check for updates in the background once every 24 hours, for a person
+    // at a terminal only. Hooks, the resident, git's hooks and merge driver
+    // run without one, and must not spend a network call or print on the way.
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        run_passive_update_check();
+    }
 
     // Log telemetry (non-blocking)
     let cmd_name = match &cli.command {
@@ -5268,6 +5319,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::LogIntent { .. } => "log-intent",
         Commands::SignIntent { .. } => "sign-intent",
         Commands::ValidateTool => "validate-tool",
+        Commands::Checks { .. } => "checks",
         Commands::Blocks { .. } => "blocks",
         Commands::Share => "share",
         Commands::Pull { .. } => "pull",
@@ -5329,7 +5381,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::CommandsRef { .. } => "commands",
         _ => "internal_command"
     };
-    track_event("cli_execution", Some(cmd_name));
+    if usage_ping::wanted(cmd_name, hook_launched) {
+        track_event("cli_execution", Some(cmd_name));
+    }
 
     match &cli.command {        Commands::Daemon => {
             println!("Initializing Aura (Agentic VCS) Core Engine...\n");
@@ -5830,7 +5884,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .and_then(|root| scope::scope_value(&root, "Aura Initializer", None)),
                 };
 
-                CheckpointStore::stage_checkpoint(&checkpoint)?;
+                CheckpointStore::stage_checkpoint(&repo, &checkpoint)?;
                 CheckpointStore::commit_staged(&repo)?;
                 println!("    {} Baseline established successfully (ID: {}).", "✓".green(), id.cyan());            }
 
@@ -5894,12 +5948,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::CaptureContext { force } => {
             // This command runs as `pre-commit`, so nothing it does may outlive
-            // the user's patience for pressing Commit. Under a GUI client there
-            // is nobody to see a spinner or press Ctrl-C, so a ceiling goes on
-            // here — in the binary, where it reaches people whose hook file was
-            // written months ago and is never rewritten, and where it works on
-            // macOS, which has no `timeout(1)` for the old hook's guard to use.
-            hook_guard::arm_time_budget();
+            // the user's patience for pressing Commit. Its time budget and
+            // memory ceiling were armed in `run_cli` (see `hook_limits`).
 
             // Heal the ignore rules here, before anything reads the index.
             //
@@ -5939,213 +5989,86 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let config = ConfigManager::load();
 
             let index = repo.index()?;
-            let mut staged_nodes = Vec::new();
 
-            // The previous checkpoint, read ONCE and as a single git note.
-            //
-            // Three places below want the same thing — "what did the last
-            // snapshot look like": the parse cache here, the deletion guard, and
-            // the blast-radius scan. Each used to call
-            // `get_all_checkpoints(..).first()`, which deserializes *every*
-            // checkpoint in history to look at one. Since a checkpoint holds the
-            // whole repo's AST, that is megabytes per note — on this repo, 517
-            // notes totalling 10.4 GB, read two or three times over on every
-            // single commit, and growing by another full AST each time. That is
-            // what made the pre-commit hook get slower forever and, on a machine
-            // with a slow disk or little memory, stop reading as slow and start
-            // reading as a hang.
-            // A read failure here means "can't tell", never "nothing was
-            // there" — the guards below simply skip rather than report an
-            // empty history as a wholesale deletion.
-            let previous_checkpoint = CheckpointStore::latest_checkpoint(&repo).ok().flatten();
+            // What this commit is answerable for: the files it writes. The
+            // save point covers the whole repository, but a gate that judged
+            // all of it would block every commit over somebody else's file.
+            let touched: std::collections::BTreeSet<String> =
+                commit_writes::staged(&repo, &index).into_iter().collect();
 
-            // The previous checkpoint's nodes, grouped by the file they came
-            // from, so an unchanged file can hand back its AST instead of being
-            // parsed again. Borrowed, not cloned — only the nodes actually reused
-            // get copied.
-            let previous_by_file: std::collections::HashMap<&str, Vec<&crate::models::AstNode>> = {
-                let mut map: std::collections::HashMap<&str, Vec<&crate::models::AstNode>> =
-                    std::collections::HashMap::new();
-                if let Some(prev) = previous_checkpoint.as_ref() {
-                    for node in &prev.ast_nodes {
-                        if let Some(path) = node.file_path.as_deref() {
-                            map.entry(path).or_default().push(node);
-                        }
-                    }
+            // The save point is built on the previous one, which is opened,
+            // not read: a file whose bytes and parser version match it keeps
+            // its piece and is never opened, parsed or copied. Only the files
+            // that changed are parsed, and only their pieces are written. A
+            // previous save point that cannot be opened (a clone that fetched
+            // the note without its pieces) means "can't tell" — the capture
+            // parses everything and the comparing gates stand down, rather
+            // than reading an empty history as a wholesale deletion.
+            let on_secret = |node: &crate::models::AstNode| {
+                let ident = node.identifier.clone().unwrap_or_else(|| "Anonymous".to_string());
+
+                // KILL SHOT FIX: Check allowlist and Dev Mode bypass
+                let is_allowed = config.secret_allowlist.contains(&ident) || config.dev_mode || *force;
+                if is_allowed {
+                    return;
                 }
-                map
-            };
-
-            // Which tracked files differ between the index and the worktree.
-            //
-            // Git answers this from stat data for anything untouched, so it costs
-            // far less than opening the files — and for every path NOT in here
-            // the index entry's own OID already *is* the content hash, so those
-            // files can be recognised as unchanged without a single read.
-            let dirty_in_worktree: std::collections::HashSet<String> = {
-                let mut set = std::collections::HashSet::new();
-                let mut opts = git2::DiffOptions::new();
-                opts.include_untracked(false);
-                if let Ok(diff) = repo.diff_index_to_workdir(Some(&index), Some(&mut opts)) {
-                    for delta in diff.deltas() {
-                        for path in [delta.old_file().path(), delta.new_file().path()] {
-                            if let Some(p) = path {
-                                set.insert(p.to_string_lossy().to_string());
-                            }
-                        }
-                    }
-                }
-                set
-            };
-
-            // Content address of everything captured, stored on the new
-            // checkpoint so the *next* commit can do the same trick.
-            let mut file_oids: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            let mut reused_files = 0usize;
-            let mut parsed_files = 0usize;
-
-            for entry in index.iter() {
-                let path_str = String::from_utf8_lossy(&entry.path).to_string();
-
-                // Skip build artifacts, dependencies, and generated files
-                if path_str.contains("node_modules/") || path_str.contains(".next/")
-                    || path_str.contains("target/") || path_str.contains("dist/")
-                    || path_str.contains("build/") || path_str.contains(".cache/")
-                    || path_str.contains("__pycache__/") || path_str.contains(".aura/")
-                    || path_str.contains(".git/") || path_str.contains("vendor/")
-                    || path_str.contains(".turbo/") || path_str.contains(".vercel/")
-                    || path_str.contains("coverage/") || path_str.contains(".output/") {
-                    continue;
-                }
-
-                let ext = detect_lang_ext(&path_str); if ext.is_empty() { continue }; let ext = ext.as_str();
-
-                // The content key, and the source only if we had to read it.
-                // Clean against the worktree → git already hashed these bytes and
-                // the file is never opened. Dirty → read once and hash what we
-                // read, which is the same read the parse would have needed.
-                let (content_key, source): (String, Option<String>) =
-                    if dirty_in_worktree.contains(&path_str) {
-                        let Ok(source_code) = fs::read_to_string(&path_str) else { continue };
-                        let oid = git2::Oid::hash_object(
-                            git2::ObjectType::Blob,
-                            source_code.as_bytes(),
-                        );
-                        let Ok(oid) = oid else { continue };
-                        (CheckpointStore::content_key(&oid.to_string()), Some(source_code))
+                if config.strict_gatekeeper_mode {
+                    spinner.finish_and_clear();
+                    let config_path = ConfigManager::get_config_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "unknown".to_string());
+                    println!("{} Semantic Sentinel: High-Entropy Secret detected in {} (Hash: {}). Commit halted!", "🚨".red().bold(), ident.yellow(), node.content_hash[0..8].to_string());
+                    println!("  {} If this is legitimate, run: {} {} {}", "↳".dimmed(), "aura request-access".cyan(), ident, "to allowlist this node.");
+                    if ConfigManager::is_strict_mode_locked(&config) {
+                        println!("  {} Strict mode is passcode-locked (human must unlock from terminal).", "💡".blue());
                     } else {
-                        (CheckpointStore::content_key(&entry.id.to_string()), None)
-                    };
-
-                // Same bytes as last checkpoint, same parser version → the AST is
-                // the same by construction, so re-deriving it would be pure cost.
-                // The old code re-parsed all 1692 parseable files on every commit
-                // no matter how few were staged; a typical commit now parses the
-                // handful it actually touched.
-                let unchanged = previous_checkpoint
-                    .as_ref()
-                    .and_then(|prev| prev.file_oids.get(&path_str))
-                    .is_some_and(|stored| *stored == content_key);
-
-                let nodes: Vec<crate::models::AstNode> = if unchanged {
-                    reused_files += 1;
-                    // An absent entry is not a miss: a file that parsed to no
-                    // nodes last time still recorded its key, and reproduces as
-                    // the empty set.
-                    previous_by_file
-                        .get(path_str.as_str())
-                        .map(|prev| prev.iter().map(|n| (*n).clone()).collect())
-                        .unwrap_or_default()
+                        println!("  {} To bypass all blocks globally, run: {}", "💡".blue(), "aura config set strict-mode false".italic());
+                    }
+                    println!("  {} (Using config: {})", "🔍".dimmed(), config_path.dimmed());
+                    std::process::exit(1);
                 } else {
-                    let source_code = match source {
-                        Some(s) => s,
-                        None => match fs::read_to_string(&path_str) {
-                            Ok(s) => s,
-                            Err(_) => continue,
-                        },
-                    };
-                    match parser.parse_file_with_path(&source_code, ext, &path_str) {
-                        Ok(parsed) => {
-                            parsed_files += 1;
-                            parsed
-                        }
-                        // Unparseable: record nothing for it, exactly as before,
-                        // so a later capture retries rather than caching a gap.
-                        Err(_) => continue,
+                    spinner.finish_and_clear();
+                    println!("{} Semantic Sentinel Warning.", "⚠️".yellow().bold());
+                    println!("  {} High-entropy pattern detected in node '{}'.", "↳".dimmed(), ident.yellow());
+                    println!("  {} Strict mode is OFF. You can enable it with: {}", "💡".blue(), "aura config set strict-mode true".italic());
+                    let should_continue = hook_guard::confirm(
+                        "Continue with commit?",
+                        true,
+                        true,
+                        "continuing, because strict mode is off and this branch is a warning, not a gate",
+                    );
+                    if !should_continue {
+                        println!("{} Commit cancelled. Review and fix the flagged node, then try again.", "✗".red().bold());
+                        std::process::exit(1);
                     }
-                };
-
-                file_oids.insert(path_str.clone(), content_key);
-
-                for node in nodes {
-                    if node.contains_secret {
-                        let ident = node.identifier.clone().unwrap_or_else(|| "Anonymous".to_string());
-
-                        // KILL SHOT FIX: Check allowlist and Dev Mode bypass
-                        let is_allowed = config.secret_allowlist.contains(&ident) || config.dev_mode || *force;
-
-                        if !is_allowed {
-                            if config.strict_gatekeeper_mode {
-                                spinner.finish_and_clear();
-                                let config_path = ConfigManager::get_config_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "unknown".to_string());
-                                println!("{} Semantic Sentinel: High-Entropy Secret detected in {} (Hash: {}). Commit halted!", "🚨".red().bold(), ident.yellow(), node.content_hash[0..8].to_string());
-                                println!("  {} If this is legitimate, run: {} {} {}", "↳".dimmed(), "aura request-access".cyan(), ident, "to allowlist this node.");
-                                if ConfigManager::is_strict_mode_locked(&config) {
-                                    println!("  {} Strict mode is passcode-locked (human must unlock from terminal).", "💡".blue());
-                                } else {
-                                    println!("  {} To bypass all blocks globally, run: {}", "💡".blue(), "aura config set strict-mode false".italic());
-                                }
-                                println!("  {} (Using config: {})", "🔍".dimmed(), config_path.dimmed());
-                                std::process::exit(1);
-                            } else {
-                                spinner.finish_and_clear();
-                                println!("{} Semantic Sentinel Warning.", "⚠️".yellow().bold());
-                                println!("  {} High-entropy pattern detected in node '{}'.", "↳".dimmed(), ident.yellow());
-                                println!("  {} Strict mode is OFF. You can enable it with: {}", "💡".blue(), "aura config set strict-mode true".italic());
-                                let should_continue = hook_guard::confirm(
-                                    "Continue with commit?",
-                                    true,
-                                    true,
-                                    "continuing, because strict mode is off and this branch is a warning, not a gate",
-                                );
-                                if !should_continue {
-                                    println!("{} Commit cancelled. Review and fix the flagged node, then try again.", "✗".red().bold());
-                                    std::process::exit(1);
-                                }
-                            }
-                        }
-                    }
-                    staged_nodes.push(node);
                 }
-            }
+            };
+            let captured = savepoint::capture::capture_head(&repo, &index, touched, &mut parser, on_secret)?;
 
             // Say what the cache actually did. A pre-commit hook that people
             // suspect of hanging should be legible about where its time went,
             // and this is the line that shows the parse work collapsing to the
             // files a commit really touched.
+            let (parsed_files, reused_files) = (captured.parsed_files, captured.reused_files);
             if reused_files > 0 {
                 spinner.set_message(format!(
                     "Parsed {parsed_files} changed file(s); reused {reused_files} unchanged"
                 ));
             }
+            let node_count = captured.node_count();
 
-            // What this commit is answerable for.
-            //
-            // `staged_nodes` is the whole repository: the checkpoint stores
-            // every parseable file, and the loop above rebuilt all of them,
-            // reusing the unchanged ones. That is right for a checkpoint and
-            // wrong for a gate. A gate that reads it judges code the author
-            // did not write in a commit that did not touch it — and on a
-            // repository of any age that means blocking every commit over
-            // somebody else's file. The gates below get the commit instead.
-            let touched: std::collections::BTreeSet<String> =
-                commit_writes::staged(&repo, &index).into_iter().collect();
-            let commit_nodes: Vec<crate::models::AstNode> = staged_nodes
-                .iter()
-                .filter(|n| n.file_path.as_deref().is_some_and(|f| touched.contains(f)))
-                .cloned()
-                .collect();
+            // The comparisons with the previous save point — deletions, edge
+            // changes, blast radius — read only what changed and the unchanged
+            // files that share a name with it. `None` when there is nothing to
+            // compare with, or it could not be read.
+            let review = match captured.review() {
+                Ok(review) => review,
+                Err(e) => {
+                    spinner.println(format!(
+                        "{} The previous save point could not be compared with ({e}); its gates are skipped.",
+                        "ℹ".blue()
+                    ));
+                    None
+                }
+            };
 
             thread::sleep(Duration::from_millis(200));
             spinner.set_message(format!("{}", "Scanning for deleted logic nodes...".bold()));
@@ -6154,19 +6077,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Compare staged AST nodes against the latest checkpoint to find deletions.
             // This is the core protection against "AI overwrites good code while building new features."
             {
-                if let Some(latest_checkpoint) = previous_checkpoint.as_ref() {
-                    let staged_identifiers: std::collections::HashSet<String> = staged_nodes.iter()
-                        .filter_map(|n| n.identifier.clone())
-                        .collect();
-
-                    // Which named nodes existed in the last checkpoint but are
-                    // gone from the staged tree? The pure decision logic lives in
-                    // `deletion_guard` so it is unit-tested and shared, not buried
-                    // inline in this 7k-line command arm.
-                    let deleted_nodes: Vec<String> = deletion_guard::detect_deleted_nodes(
-                        latest_checkpoint.ast_nodes.iter().map(|n| n.identifier.as_deref()),
-                        &staged_identifiers,
-                    );
+                if let Some(review) = review.as_ref() {
+                    // Which named nodes existed in the last save point but are
+                    // gone from this one? `deletion_guard` decides, over the
+                    // files that changed and any unchanged file holding the name.
+                    let deleted_nodes: Vec<String> = review.deleted.clone();
 
                     if !deleted_nodes.is_empty() {
                         spinner.finish_and_clear();
@@ -6415,83 +6330,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
 
             let mut intent = std::env::var("AURA_INTENT").unwrap_or_else(|_| {
-                if staged_nodes.is_empty() {
+                if node_count == 0 {
                     "No semantic logic changes detected in staged files.".to_string()
                 } else {
-                    format!("Automatically tracked {} semantic logic node(s) across staged files.", staged_nodes.len())
+                    format!("Automatically tracked {} semantic logic node(s) across staged files.", node_count)
                 }
             });
 
             // MCP Native Integration (Standard API)
             // Agents use the MCP server to write to this standard intent file
             if let Ok(mcp_intent) = fs::read_to_string(".gemini.intent") {
-                agent_id = "MCP Connected Agent".to_string();
-                intent = format!("[MCP Standard Protocol]\n{}", mcp_intent.trim());
-                spinner.println(format!("{} Intercepted native MCP intent payload", "⚡".blue()));
+                // Older Gemini hooks, still installed until setup runs again, save
+                // the model's reply here under this prefix. A reply is never a
+                // stated intent, so it is cleared and not adopted.
+                if !mcp_intent.trim_start().starts_with("[Gemini CLI]") {
+                    agent_id = "MCP Connected Agent".to_string();
+                    intent = format!("[MCP Standard Protocol]\n{}", mcp_intent.trim());
+                    spinner.println(format!("{} Intercepted native MCP intent payload", "⚡".blue()));
+                }
                 let _ = fs::remove_file(".gemini.intent");
             }
 
-            // Scrape context (Claude Code)
-            // Claude Code stores its transcripts in ~/.claude/projects/<sanitized_path>/<id>.jsonl
-            let home_dir = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            let current_dir = std::env::current_dir().unwrap_or_default();
-            let dir_name = current_dir.to_string_lossy().into_owned();
-            let re = regex::Regex::new(r"[^a-zA-Z0-9]").unwrap();
-            let safe_name = re.replace_all(&dir_name.trim_start_matches('/'), "-").to_string();
-            
-            let claude_dir = Path::new(&home_dir).join(".claude").join("projects").join(&safe_name);
-            if let Ok(entries) = fs::read_dir(claude_dir) {
-                let mut latest_file = None;
-                let mut latest_time = SystemTime::UNIX_EPOCH;
-                for entry in entries.flatten() {
-                    if let Ok(meta) = entry.metadata() {
-                        if let Ok(time) = meta.modified() {
-                            if time > latest_time && entry.path().extension().unwrap_or_default() == "jsonl" {
-                                latest_time = time;
-                                latest_file = Some(entry.path());
-                            }
-                        }
-                    }
-                }
-                if let Some(path) = latest_file {
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        if let Some(last_line) = content.lines().last() {
-                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(last_line) {
-                                if let Some(text) = json.get("text").and_then(|t| t.as_str()) {
-                                    agent_id = "Claude Code (Anthropic CLI)".to_string();
-                                    intent = format!("[Scraped from Claude JSONL]\n{}", text);
-                                    spinner.println(format!("{} Intercepted Claude Code transcript", "⚡".purple()));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Scrape context (OpenCode)
-            // OpenCode uses an .opencode/transcripts directory locally
-            if let Ok(entries) = fs::read_dir(".opencode/transcripts") {
-                let mut latest_file = None;
-                let mut latest_time = SystemTime::UNIX_EPOCH;
-                for entry in entries.flatten() {
-                    if let Ok(meta) = entry.metadata() {
-                        if let Ok(time) = meta.modified() {
-                            if time > latest_time && entry.path().extension().unwrap_or_default() == "md" {
-                                latest_time = time;
-                                latest_file = Some(entry.path());
-                            }
-                        }
-                    }
-                }
-                if let Some(path) = latest_file {
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        agent_id = "OpenCode (Terminal Agent)".to_string();
-                        intent = format!("[Scraped from OpenCode Transcript]\n{}", content.lines().last().unwrap_or(""));
-                        spinner.println(format!("{} Intercepted OpenCode session", "⚡".green()));
-                    }
-                }
-            }
-
+            // Agent transcripts are never read for this: what capture records is
+            // pushed with the repo, and a transcript holds whatever was typed.
             // Fallback: Use git commit message as intent if no agent provided one
             // This covers VS Code, Cursor, and any agent that doesn't call aura_log_intent
             if intent.starts_with("Automatically tracked") || intent == "No semantic logic changes detected in staged files." {
@@ -6512,21 +6373,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                // Also check the intent log JSONL for recent entries (from watcher or MCP)
-                if intent.starts_with("Automatically tracked") {
-                    if let Ok(log) = fs::read_to_string(".aura/intent_log.jsonl") {
-                        if let Some(last_line) = log.lines().last() {
-                            if let Ok(entry) = serde_json::from_str::<serde_json::Value>(last_line) {
-                                if let Some(logged_intent) = entry["intent"].as_str() {
-                                    let agent = entry["agent_id"].as_str().unwrap_or("unknown");
-                                    intent = format!("[From intent log — {}] {}", agent, logged_intent);
-                                    agent_id = agent.to_string();
-                                    spinner.println(format!("{} Recovered intent from Aura intent log", "⚡".cyan()));
-                                }
-                            }
-                        }
-                    }
-                }
+                // The log's last row is not adopted: any writer may have left it,
+                // for any change. A stated intent arrives by `.gemini.intent` above.
             }
 
             // ── Session lifecycle: link this commit to an agent session ──
@@ -6562,16 +6410,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Capture full Claude Code transcript into session storage
             session::capture_full_transcript();
 
-            // One checkpoint read shared by the edge-delta gate below and the
-            // blast-radius scan further down — get_all_checkpoints deserializes
-            // every shadow checkpoint, far too expensive to pay twice per commit.
-            let latest_checkpoint = CheckpointStore::get_all_checkpoints(&repo)
-                .ok()
-                .and_then(|cps| cps.into_iter().next());
-
             // Intent Verification (Logic Alignment): Prevent "Intent Poisoning"
             // Ensure the AI's text intent actually aligns with the code it modified.
-            if !force && agent_id != "Aura Continuous Daemon" && !staged_nodes.is_empty() {
+            if !force && agent_id != "Aura Continuous Daemon" && node_count > 0 {
                 // Check if aura_log_intent was actually called (marker file must exist)
                 let intent_was_logged = std::path::Path::new(".aura/.intent_logged").exists();
 
@@ -6589,7 +6430,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if config.strict_gatekeeper_mode {
                         spinner.finish_and_clear();
                         println!("{} Intent Not Logged: You must call {} before committing.", "🚨".red().bold(), "aura_log_intent".cyan().bold());
-                        println!("  {} {} logic nodes were modified but no intent was logged via the MCP tool.", "↳".dimmed(), staged_nodes.len());
+                        println!("  {} {} logic nodes were modified but no intent was logged via the MCP tool.", "↳".dimmed(), node_count);
                         println!("\n  {} {}", "How to Fix:".bold().green(), "Call aura_log_intent with a description of your changes:");
                         println!("    {} aura_log_intent(\"<describe what you changed and why>\")", "→".dimmed());
                         println!("\n{} Commit halted.", "✗".red().bold());
@@ -6600,7 +6441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     spinner.println(format!(
                         "{} {} logic node(s) changed without a logged intent — capturing anyway (warn-only mode).",
                         "ℹ".blue(),
-                        staged_nodes.len()
+                        node_count
                     ));
                     spinner.println(format!(
                         "  {} For an explicit reasoning trail run {}, or enforce it with {}.",
@@ -6623,12 +6464,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("  {} {}", "Why:".bold(), "The AI agent modified logic nodes but failed to provide an explicit semantic explanation.");
                         println!("  {} Aura requires all logic changes to be explicitly acknowledged to maintain the Merkle-Graph integrity.", "↳".dimmed());
                         
-                        let mut identified_nodes = Vec::new();
-                        for node in &staged_nodes {
-                            if let Some(ref ident) = node.identifier {
-                                identified_nodes.push(ident.clone());
-                            }
-                        }
+                        let identified_nodes = captured.commit_symbols();
                         println!("  {} Identified modified nodes: {}", "↳".dimmed(), identified_nodes.join(", ").yellow().bold());
                         println!("\n  {} {}", "How to Fix:".bold().green(), "Update your commit message to explain WHY you changed these nodes.");
                         if ConfigManager::is_strict_mode_locked(&config) {
@@ -6656,18 +6492,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                let mut identified_nodes = Vec::new();
-                let mut changed_files: Vec<String> = Vec::new();
-                for node in &staged_nodes {
-                    if let Some(ref ident) = node.identifier {
-                        identified_nodes.push(ident.clone());
-                    }
-                    if let Some(ref f) = node.file_path {
-                        if !changed_files.contains(f) {
-                            changed_files.push(f.clone());
-                        }
-                    }
-                }
+                // What this commit changed, to name in the messages below.
+                let identified_nodes = captured.commit_symbols();
+                let changed_files = captured.commit_files();
 
                 // The commit message is not the only place the reason lives,
                 // and it is usually the terser one. `aura log-intent` wrote
@@ -6680,7 +6507,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     logged: logged_intent,
                     declared_paths,
                 };
-                let alignment = intent_alignment::align(&stated, &identified_nodes, &changed_files);
+                // Judged against every name and file in the save point, as
+                // before, but the commit's own names are tried first and the
+                // rest are read only if nothing cheaper connects.
+                let alignment = captured.alignment(&stated).unwrap_or_else(|_| {
+                    intent_alignment::align(&stated, &identified_nodes, &changed_files)
+                });
                 let aligned = alignment.is_aligned();
                 // Gate 4 below hunts for a removed dependency by name in the
                 // reason. It gets the whole reason, for the same cause.
@@ -6746,13 +6578,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // passes it untouched. Diff the dependency edges of RETAINED
                 // nodes between the last checkpoint and the staged tree;
                 // removed edges must be named in the intent prose.
-                if let Some(ref latest) = latest_checkpoint {
-                    // Both sides are whole-repository snapshots, so the diff has
-                    // to be narrowed to what this commit actually writes before
+                if let Some(review) = review.as_ref() {
+                    // Already narrowed to what this commit writes before
                     // anything is asked of its author. See `within_files`.
-                    let delta = edge_delta::diff_edges(&latest.ast_nodes, &staged_nodes)
-                        .within_files(&touched);
-                    let unexplained = edge_delta::unexplained_removals(&delta, &intent_lower);
+                    let delta = &review.edges;
+                    let unexplained = edge_delta::unexplained_removals(delta, &intent_lower);
                     if !unexplained.is_empty() {
                         let has_sensitive = unexplained.iter().any(|e| e.sensitive);
                         if has_sensitive && config.strict_gatekeeper_mode {
@@ -6811,37 +6641,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // Proactive Blast Radius Detection (reuses the hoisted checkpoint read)
-            if let Some(ref latest) = latest_checkpoint {
-                let mut modified_identifiers = Vec::new();
-                for current_node in &staged_nodes {
-                    let mut is_modified = true;
-                    for past_node in &latest.ast_nodes {
-                        if past_node.identifier == current_node.identifier && past_node.content_hash == current_node.content_hash {
-                            is_modified = false;
-                            break;
-                        }
-                    }
-                    if is_modified {
-                        if let Some(ref ident) = current_node.identifier {
-                            modified_identifiers.push(ident.clone());
-                        }
-                    }
-                }
-
-                let mut tainted_downstream = Vec::new();
-                for past_node in &latest.ast_nodes {
-                    for dep in &past_node.dependencies {
-                        if modified_identifiers.contains(&dep.name) {
-                            if let Some(ref past_ident) = past_node.identifier {
-                                if !tainted_downstream.contains(past_ident) {
-                                    tainted_downstream.push(past_ident.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-
+            // Proactive Blast Radius Detection: previous nodes that depend on
+            // a node this commit changed.
+            if let Some(review) = review.as_ref() {
+                let tainted_downstream = &review.tainted;
                 if !tainted_downstream.is_empty() {
                     spinner.println(format!("{} Proactive Blast Radius: The following downstream logic blocks may be tainted by this change:", "⚠️".yellow().bold()));
                     for tainted in tainted_downstream {
@@ -6877,25 +6680,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|m| {
                     m.with_checkpoint(
                         Some(id.clone()),
-                        latest_checkpoint.as_ref().map(|c| c.id.clone()),
+                        captured.previous_id().map(str::to_string),
                     )
                 })
                 .and_then(|m| serde_json::to_value(&m).ok());
 
-            let checkpoint = CheckpointData {
+            // The note is this small manifest; the nodes are the pieces the
+            // capture already wrote.
+            let meta = savepoint::SaveMeta {
                 id: id.clone(),
                 agent_id,
                 intent,
-                ast_nodes: staged_nodes.clone(),
                 timestamp,
                 intent_vector,
                 intent_vector_model,
                 env_fingerprint,
-                file_oids,
                 scope: checkpoint_scope,
             };
-
-            CheckpointStore::stage_checkpoint(&checkpoint)?;
+            CheckpointStore::stage_save_point(&savepoint::Manifest::new(meta, captured.pieces.clone()))?;
 
             // Increment session checkpoint count
             session::SessionManager::increment_checkpoint();
@@ -6962,7 +6764,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // commit". A gate that lies about having gated is worse than no
             // gate, so those failures now halt the commit for real.
             if let Some(root) = repo.workdir() {
-                let runs = ci::run_pre_commit_additive(&repo, root, &commit_nodes);
+                let runs = ci::run_pre_commit_additive(&repo, root, captured.commit_nodes());
                 let blockers = ci::unenforced_blockers(&runs);
                 if !blockers.is_empty() && !*force {
                     spinner.finish_and_clear();
@@ -6979,34 +6781,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // capped, deduped — attribution is the git user (`agent: None`) and
             // the awareness store is self-bounded, so this can't firehose.
             {
-                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-                for node in &staged_nodes {
-                    if seen.len() >= 25 {
-                        break;
-                    }
-                    let Some(ident) = node.identifier.as_deref() else { continue };
-                    if ident.is_empty() || ident.eq_ignore_ascii_case("anonymous") || ident.starts_with("__") {
-                        continue;
-                    }
-                    if !node.top_level {
-                        continue;
-                    }
-                    // Definitions only — not call-sites, locals, or expressions.
-                    let k = node.kind.as_str();
-                    let is_def = k.contains("function")
-                        || k.contains("method")
-                        || k.contains("class")
-                        || k.contains("struct")
-                        || k.contains("interface")
-                        || k.contains("enum")
-                        || k.contains("trait");
-                    if !is_def || !seen.insert(ident) {
-                        continue;
-                    }
+                // The first 25 distinct named top-level definitions, in path
+                // order; pieces are read only until they are found.
+                for (file, ident) in captured.first_definitions(25).unwrap_or_default() {
                     let _ = awareness::emit::emit(awareness::emit::EmitInput {
                         kind: awareness::AwarenessKind::Committed,
-                        file: node.file_path.clone(),
-                        symbol: Some(ident.to_string()),
+                        file,
+                        symbol: Some(ident),
                         intent: None,
                         impact: None,
                         agent: None,
@@ -7045,32 +6826,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // no HEAD to attach to — the staged file is the durable record.
                 println!("{} Checkpoint logic staged.", "✓".green().bold());
             }
-            println!("  {} {} semantic nodes tracked", "↳".dimmed(), staged_nodes.len().to_string().cyan());
+            println!("  {} {} semantic nodes tracked", "↳".dimmed(), node_count.to_string().cyan());
             println!("  {} Session: {}", "↳".dimmed(), sess.session_id.dimmed());
         }
         Commands::InjectTrailer { commit_msg_file } => {
-            if let Ok(Some(data)) = CheckpointStore::read_staged() {
-                let trailer = format!("\n\nAura-Checkpoint: {}\n", data.id);
+            // The id is the first field of the staged file; the rest of it —
+            // the whole repository's graph — is not needed to name it.
+            if let Some(id) = CheckpointStore::staged_id() {
+                let trailer = format!("\n\nAura-Checkpoint: {}\n", id);
                 let mut file = OpenOptions::new().append(true).open(commit_msg_file)?;
                 file.write_all(trailer.as_bytes())?;
             }
         }
         Commands::PersistCheckpoint => {
             let repo = open_repo()?;
-            if let Ok(Some(data)) = CheckpointStore::read_staged() {
+            // Read the staged checkpoint once, straight into a compact blob.
+            // The note and the shadow copy below are both that one object —
+            // nothing here ever holds the checkpoint itself.
+            let staged = match CheckpointStore::staged_blob(&repo) {
+                Ok(staged) => staged,
+                Err(e) => {
+                    // Left in place: it is the only copy, and a later run (or a
+                    // person) can still look at it.
+                    eprintln!("Staged checkpoint could not be read, so it was not recorded: {}", e);
+                    None
+                }
+            };
+            if let Some(staged) = staged {
+                let header = &staged.header;
                 // Persist to git notes (primary)
-                if let Err(e) = CheckpointStore::commit_staged(&repo) {
-                    println!("Failed to persist checkpoint: {}", e);
-                } else {
-                    println!("{} Checkpoint {} permanently recorded in Git metadata.", "✓".green().bold(), &data.id[0..8]);
+                match CheckpointStore::note_on_head(&repo, &staged) {
+                    Ok(Some(_)) => {
+                        CheckpointStore::cleanup_staged();
+                        println!(
+                            "{} Checkpoint {} permanently recorded in Git metadata.",
+                            "✓".green().bold(),
+                            crate::text::clip(&header.id, 8)
+                        );
+                    }
+                    Ok(None) => println!("No commit to attach checkpoint {} to yet; it stays staged.", crate::text::clip(&header.id, 8)),
+                    Err(e) => println!("Failed to persist checkpoint: {}", e),
                 }
 
                 // Condense to shadow branch (rebase-proof backup)
-                let session_json = session::SessionManager::get_active_session()
-                    .and_then(|s| serde_json::to_string_pretty(&s).ok());
-                if let Err(e) = CheckpointStore::condense_to_shadow(
-                    &repo, &data, session_json.as_deref()
-                ) {
+                if let Err(e) = CheckpointStore::condense_blob_to_shadow(&repo, header, staged.blob) {
                     // Non-fatal — notes are the primary store
                     eprintln!("Shadow branch write skipped: {}", e);
                 }
@@ -7145,7 +6944,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Cloud sync (if configured)
                 // PRIVACY: Only sync structured metadata — never raw messages/transcripts.
-                // Transcripts stay local (on disk + shadow branch). Cloud gets:
+                // Transcripts stay local (on disk only). Cloud gets:
                 // session metadata, token counts, file list, model name, summary.
                 let config = crate::config::ConfigManager::load();
                 if config.sync_enabled && config.cloud_api_token.is_some() {
@@ -7181,8 +6980,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // keep it on its own thread so a hung connection
                             // times out against the client's own deadline
                             // rather than blocking git forever.
+                            let fresh = crate::sync::FreshCheckpoint { header: header.clone(), blob: staged.blob };
                             let handle = std::thread::spawn(move || {
-                                crate::sync::GlobalSync::sync_checkpoints(&remote);
+                                crate::sync::GlobalSync::sync_checkpoints(&remote, Some(&fresh));
                                 // The notes only exist when the pre-commit
                                 // hook ran. Mirror the commits from git too,
                                 // so a commit that skipped Aura entirely still
@@ -7324,6 +7124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // is emitted unconditionally — empty rules still render a
             // self-explaining stub so the receiving agent sees the
             // surface and doesn't ask "what taste?".
+            let mut taste_block = String::new();
             {
                 let repo_root = repo.workdir().map(|w| w.to_path_buf());
                 if let Some(root) = repo_root {
@@ -7338,12 +7139,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ))
                         .take(20)
                         .collect();
-                    xml_payload.push_str("\n<learned_taste>\n");
+                    taste_block.push_str("\n<learned_taste>\n");
                     if active.is_empty() {
-                        xml_payload.push_str("  <!-- No taste rules learned yet. Make a few commits and rerun handover. -->\n");
+                        taste_block.push_str("  <!-- No taste rules learned yet. Make a few commits and rerun handover. -->\n");
                     } else {
                         for r in &active {
-                            xml_payload.push_str(&format!(
+                            taste_block.push_str(&format!(
                                 "  <rule id=\"{}\" template=\"{}\" language=\"{}\" confidence=\"{:.2}\">{}</rule>\n",
                                 r.id,
                                 r.template,
@@ -7353,9 +7154,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ));
                         }
                     }
-                    xml_payload.push_str("</learned_taste>\n");
+                    taste_block.push_str("</learned_taste>\n");
                 }
             }
+            xml_payload.push_str(&taste_block);
 
             // In a real product, we would pipe this into pbcopy or directly into the target agent's config file
             println!("\n{}", xml_payload.dimmed());
@@ -7364,14 +7166,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let config = crate::config::ConfigManager::load();
             if config.sync_enabled && config.cloud_api_token.is_some() {
                 let session_id = session::SessionManager::get_active_session().map(|s| s.session_id);
-                let token_count = xml_payload.len() as u64 / 4;
+                // The block above is for the next agent on this machine. The
+                // cloud gets what changed, without the conversation or the
+                // logged text, which older versions filled with prompts.
+                continuity::clear_recorded_text(&mut carryover);
+                let upload = format!("{}{}", continuity::render::to_xml(&carryover), taste_block);
+                let token_count = upload.len() as u64 / 4;
                 const MAX_PUSH: usize = 256 * 1024;
-                let summary_push = if xml_payload.len() > MAX_PUSH {
+                let summary_push = if upload.len() > MAX_PUSH {
                     let mut end = MAX_PUSH;
-                    while !xml_payload.is_char_boundary(end) { end -= 1; }
-                    format!("{}\n<!-- truncated: original {} bytes -->", &xml_payload[..end], xml_payload.len())
+                    while !upload.is_char_boundary(end) { end -= 1; }
+                    format!("{}\n<!-- truncated: original {} bytes -->", &upload[..end], upload.len())
                 } else {
-                    xml_payload.clone()
+                    upload
                 };
                 crate::sync::GlobalSync::push_handover(
                     session_id.as_deref(),
@@ -7713,9 +7520,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Map => {
             println!("\n{} {}\n", "🕸️".bold(), "Aura Semantic Merkle-Graph (Latest State)".bold().cyan());
             let repo = open_repo()?;
-            let latest = CheckpointStore::latest_checkpoint(&repo)?;
-            
-            if let Some(latest) = latest.as_ref() {
+            // Read a file at a time, and no more of the graph than the size
+            // limit every other graph reader keeps to; say so when cut.
+            let budget = savepoint::read::Budget::new(savepoint::Limits {
+                max_piece_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+                max_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+                deadline: None,
+                skip_oversized: true,
+            });
+            let mut nodes: Vec<crate::models::AstNode> = Vec::new();
+            let read = CheckpointStore::latest_save_point(&repo).map(|point| {
+                point.nodes::<crate::models::AstNode>(&budget, &mut |node| {
+                    nodes.push(node);
+                    checkpoint_stream::NodeFlow::More
+                })
+            });
+            if let Some(Err(e)) = &read {
+                eprintln!("  {} Only part of the graph was read: {}", "⚠".yellow(), e);
+            } else if budget.skipped() > 0 {
+                eprintln!("  {} {} file(s) over the read limit were left out.", "⚠".yellow(), budget.skipped());
+            }
+
+            if read.is_some() {
                 use petgraph::Graph;
                 use petgraph::dot::{Dot, Config};
                 use std::collections::HashMap;
@@ -7724,14 +7550,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut node_indices = HashMap::new();
 
                 // Add all nodes
-                for node in &latest.ast_nodes {
+                for node in &nodes {
                     let name = node.identifier.clone().unwrap_or_else(|| "Anonymous".to_string());
                     let idx = graph.add_node(format!("{} ({})", name, node.kind));
                     node_indices.insert(name.clone(), idx);
                 }
 
                 // Add edges based on dependencies
-                for node in &latest.ast_nodes {
+                for node in &nodes {
                     let name = node.identifier.clone().unwrap_or_else(|| "Anonymous".to_string());
                     if let Some(&from_idx) = node_indices.get(&name) {
                         for dep in &node.dependencies {
@@ -7994,17 +7820,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             match Repository::open(".") {
                 Ok(repo) => {
-                    match CheckpointStore::latest_checkpoint(&repo) {
-                        Ok(checkpoint) => {
-                            if let Some(latest) = checkpoint {
-                                println!("  {} {}: {}", "📍".blue(), "Latest Checkpoint".bold(), crate::text::clip(&latest.id, 8).to_string().cyan());
-                                println!("  {} {}: {} logic nodes tracked", "🧠".magenta(), "Merkle-Graph Size".bold(), latest.ast_nodes.len().to_string().yellow());
-                            } else {
-                                println!("  {} {}", "ℹ️ ".blue(), "No semantic checkpoints found. Run `aura capture-context` or `git commit` to start tracking.".dimmed());
-                            }
-                        },
-                        Err(_) => {
+                    // The header alone: id and node count, never the nodes.
+                    match CheckpointStore::latest_headers(&repo, 1).into_iter().next() {
+                        Some(latest) => {
+                            println!("  {} {}: {}", "📍".blue(), "Latest Checkpoint".bold(), crate::text::clip(&latest.id, 8).to_string().cyan());
+                            println!("  {} {}: {} logic nodes tracked", "🧠".magenta(), "Merkle-Graph Size".bold(), latest.node_count.to_string().yellow());
+                        }
+                        None if CheckpointStore::count(&repo) > 0 => {
                             println!("  {} {}", "⚠️".yellow(), "Could not read semantic history.".dimmed());
+                        }
+                        None => {
+                            println!("  {} {}", "ℹ️ ".blue(), "No semantic checkpoints found. Run `aura capture-context` or `git commit` to start tracking.".dimmed());
                         }
                     }
                 },
@@ -8378,6 +8204,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(id) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let _ = live_sync::beat_session(id, agent);
             }
+            // The hook already runs this in the background: the one place on
+            // every agent's path that can renew held zones without making
+            // anyone wait. At most one request a minute, and silent.
+            let _ = team_zones::renew::heartbeat();
         }
 
         Commands::Sessions { prune } => {
@@ -10276,11 +10106,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
 
                             // Extract function bodies using splice logic to find each function's text
+                            let bodies = crate::function_body::FunctionBodies::new(&source);
                             let mut payloads = Vec::new();
                             for node in &nodes {
                                 if let Some(ref ident) = node.identifier {
                                     // Use the splice finder to extract the function body from source
-                                    if let Some(body) = live_sync::extract_function_body(&source, ident) {
+                                    if let Some(body) = bodies.body_of(ident) {
                                         payloads.push(live_sync::SyncFunctionPayload {
                                             file_path: file.clone(),
                                             function_name: ident.clone(),
@@ -10926,6 +10757,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report.acked.to_string().green(),
                 report.dropped.to_string().yellow(),
                 report.bumped.to_string().red());
+            if report.held > 0 {
+                println!("  {} held: {} (queued text that isn't marked safe to send; left in place, not sent)",
+                    "↳".dimmed(),
+                    report.held);
+            }
             if report.bumped > 0 {
                 println!("  {} {} entr{} remain queued — the daemon keeps retrying with backoff",
                     "⚠".yellow(),
@@ -10991,6 +10827,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log_entry["developer"] = serde_json::json!(identity.email);
                 log_entry["developer_handle"] = serde_json::json!(identity.handle);
             }
+            text_policy::stamp(&mut log_entry);
             // CAP-01: scope the row or quarantine it — a save with no
             // resolvable identity must not attach to this project's log.
             match scope::stamp_or_quarantine(
@@ -11048,10 +10885,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .extension().and_then(|e| e.to_str()).unwrap_or("");
                         if let Ok(mut parser) = SemanticParser::new() {
                             if let Ok(nodes) = parser.parse_file(&source, ext) {
+                                let bodies = crate::function_body::FunctionBodies::new(&source);
                                 let payloads: Vec<live_sync::SyncFunctionPayload> = nodes.iter()
                                     .filter_map(|n| {
                                         let ident = n.identifier.as_ref()?;
-                                        let body = live_sync::extract_function_body(&source, ident)?;
+                                        let body = bodies.body_of(ident)?;
                                         Some(live_sync::SyncFunctionPayload {
                                             file_path: file_path.clone(),
                                             function_name: ident.clone(),
@@ -11122,10 +10960,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .extension().and_then(|e| e.to_str()).unwrap_or("");
                                 if let Ok(mut parser) = SemanticParser::new() {
                                     if let Ok(nodes) = parser.parse_file(&source, ext) {
+                                        let bodies = crate::function_body::FunctionBodies::new(&source);
                                         let fn_bodies: Vec<(String, String)> = nodes.iter()
                                             .filter_map(|n| {
                                                 let ident = n.identifier.as_ref()?;
-                                                let body = live_sync::extract_function_body(&source, ident)?;
+                                                let body = bodies.body_of(ident)?;
                                                 Some((ident.clone(), body))
                                             }).collect();
                                         let scaffold = aura_merge::extract_scaffold(&source, &fn_bodies);
@@ -11279,11 +11118,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // shape `aura save` / the shell's aura_log_intent write, drops the
             // `.aura/.intent_logged` marker, and ALWAYS exits 0. Prints nothing
             // on success; warnings go to stderr only.
-            let trimmed = text.trim();
+            // Older staged hook scripts still send whole shell commands.
+            let kept = hook_label::without_command(text.trim(), tool.as_deref());
+            let trimmed: &str = &kept;
             if trimmed.is_empty() {
                 eprintln!("aura log-intent: empty intent, nothing logged");
                 return Ok(());
             }
+            // Nobody waits on this command, so nothing would notice it running
+            // for hours; `run_cli` armed its deadline (see `hook_limits`).
 
             // Resolve the repo root the way the rest of the CLI does: discover
             // upward from cwd. NO "." fallback any more (CAP-01): an intent
@@ -11427,6 +11270,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 entry["developer_handle"] = serde_json::json!(identity.handle);
             }
 
+            // The row's words are final here, so they can be marked.
+            text_policy::stamp(&mut entry);
+
             // CAP-01: every new intent row carries the canonical scope
             // manifest, or it goes to quarantine — never to the log unscoped.
             if let Err(reason) = scope::stamp_or_quarantine(
@@ -11551,6 +11397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // validate_tool module so the dispatch stays thin.
             validate_tool::run()?;
         }
+        Commands::Checks { sub } => checks::run(sub)?,
         Commands::Blocks { sub } => {
             use colored::Colorize;
             match sub {
@@ -11632,10 +11479,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .extension().and_then(|e| e.to_str()).unwrap_or("");
                         if let Ok(mut parser) = SemanticParser::new() {
                             if let Ok(nodes) = parser.parse_file(&source, ext) {
+                                let bodies = crate::function_body::FunctionBodies::new(&source);
                                 let payloads: Vec<live_sync::SyncFunctionPayload> = nodes.iter()
                                     .filter_map(|n| {
                                         let ident = n.identifier.as_ref()?;
-                                        let body = live_sync::extract_function_body(&source, ident)?;
+                                        let body = bodies.body_of(ident)?;
                                         Some(live_sync::SyncFunctionPayload {
                                             file_path: file_path.clone(),
                                             function_name: ident.clone(),
@@ -12365,15 +12213,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("  {} held while this session is alive · {} to drop it",
                                 "•".dimmed(),
                                 format!("aura team zones release {}", local.zone_id).cyan());
-                            if let Err(e) = live_sync::create_remote_zone(patterns, mode, label.as_deref()) {
-                                println!("  {} not shared with the team: {}", "•".dimmed(), e.dimmed());
-                            }
-                            let cfg = crate::config::ConfigManager::load();
-                            if cfg.sync_enabled && cfg.cloud_api_token.is_some() {
-                                for p in patterns {
-                                    crate::sync::GlobalSync::push_zone(p, mode);
-                                }
-                            }
+                            // Shared under the local id, so `release <id>` above
+                            // clears the team copy as well. Repo-scoped on the
+                            // live route; org-wide only when this cloud has no
+                            // live route at all, never because it refused.
+                            let shared = team_zones::share_claim(
+                                patterns, mode, label.as_deref(), &local.zone_id, team_zones::holder(),
+                            );
+                            println!("  {} {}", "•".dimmed(), shared.describe().dimmed());
                         }
                         ZoneSubcommands::List { json } => {
                             // Local first, because local is what enforces. This
@@ -12436,9 +12283,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     v.zone.zone_id, v.zone.session_id, human_age(v.age_secs)
                                 ).dimmed());
                             }
-                            if let Err(e) = &remote {
-                                println!("  {} team-wide zones unavailable: {}", "•".dimmed(), e.dimmed());
-                            }
+                            team_zones::board::print(&remote, &team_zones::zone_repo());
                             println!();
                         }
                         ZoneSubcommands::Release { zone_id } => {
@@ -12490,7 +12335,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let blocked = resp["blocked"].as_bool().unwrap_or(false);
                                     let conflicts = resp["conflicts"].as_array();
                                     if let Some(items) = conflicts {
-                                        if items.is_empty() {
+                                        if let (true, Some(why)) = (items.is_empty(), team_zones::board::not_visible(&resp)) {
+                                            println!("  {} team board: {}", "•".dimmed(), why);
+                                        } else if items.is_empty() {
                                             println!("{} No zone conflicts for {}", "✓".green().bold(), file_path.cyan());
                                         } else {
                                             for c in items {
@@ -15223,6 +15070,7 @@ fn run_intents(action: &IntentsAction) -> Result<(), String> {
                         "read": report.read,
                         "stored": report.stored,
                         "queued_batches": report.queued,
+                        "held": report.held,
                         "repo": repo_slug::of_cwd(),
                     })
                 );
@@ -15234,6 +15082,14 @@ fn run_intents(action: &IntentsAction) -> Result<(), String> {
                     if report.read == 1 { "" } else { "s" },
                     report.stored.to_string().cyan(),
                 );
+                if report.held > 0 {
+                    println!(
+                        "  {} {} held on this machine: older Aura versions could log prompts as \
+                         reasons, so only text marked safe is sent",
+                        "↳".dimmed(),
+                        report.held,
+                    );
+                }
                 if report.queued > 0 {
                     // Say it plainly: the rows are not lost, they are waiting.
                     println!(

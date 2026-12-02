@@ -29,7 +29,6 @@ import { beginWindowDrag } from "../../lib/windowDrag";
 
 import { AgentIcon } from "../agent/AgentIcon";
 import { MarkdownInline } from "../MarkdownView";
-import { Pet } from "./Pet";
 import { api } from "../../lib/api";
 import {
   emitHudRequestFull,
@@ -124,16 +123,6 @@ function readHudOpacityLS(): number {
   }
 }
 
-// The desk-pet toggle (settingsStore's `LS.hudPet`). Read synchronously at mount
-// so the pet paints with the first frame; kept live via `hud:settings`.
-function readHudPetLS(): boolean {
-  try {
-    return localStorage.getItem("aura.hud.pet") !== "false";
-  } catch {
-    return true;
-  }
-}
-
 // Sidebar panel dims (px) live in shared localStorage too; read at mount and
 // kept live via `hud:settings`. Clamped to the same ranges Settings enforces.
 function readHudNumLS(key: string, fallback: number, lo: number, hi: number): number {
@@ -224,7 +213,6 @@ export function HudApp() {
   // the very first paint is already in the right shape; kept live by the mount
   // effect + the `hud:settings` subscription below.
   const [mode, setMode] = useState<HudPresentationMode>(readHudModeLS);
-  const [petOn, setPetOn] = useState(readHudPetLS);
   // The sidebar panel has a light + a dark skin; follow the app's resolved
   // theme so it matches the rest of the desktop instead of always glaring
   // white. Reads the shared `aura.theme` (same origin) and updates live when
@@ -404,7 +392,6 @@ export function HudApp() {
       setSidebarW(Math.min(480, Math.max(240, p.sidebarWidth)));
       setSidebarH(Math.min(900, Math.max(320, p.sidebarHeight)));
       void api.hudSetOpacity(p.opacity).catch(() => {});
-      if (typeof p.pet === "boolean") setPetOn(p.pet);
     }).then((f) => {
       un = f;
     });
@@ -773,7 +760,6 @@ export function HudApp() {
 
   return (
     <div className={`hud-root hud-status-${state.status}`}>
-      {petOn && !sidebarCollapsed ? <Pet status={state.status} /> : null}
       <div
         ref={pillRef}
         className={`hud-pill${expanded ? " is-expanded" : ""}`}

@@ -34,7 +34,23 @@ import {
   uncheckableShort,
   type IntentBasis,
 } from "../src/lib/intentBasis";
-import { isAutoStubText } from "../src/lib/sessionMeta";
+import { intentProvenance, isAutoStubText, PROMPT_SENT_TEXT } from "../src/lib/sessionMeta";
+
+describe("a message sent to an agent", () => {
+  test("is never counted as a stated reason", () => {
+    const row = { intent: PROMPT_SENT_TEXT, changeset: { files: [], source: "agent_prompt" } };
+    expect(intentBasis([{ intent: PROMPT_SENT_TEXT, source: "agent_prompt" }])).toBe("uncaptured");
+    expect(intentProvenance(row as unknown as Parameters<typeof intentProvenance>[0])).toBe("uncaptured");
+  });
+
+  test("uses no word that would satisfy the deletion checks", () => {
+    expect(PROMPT_SENT_TEXT).not.toMatch(/remov|delet|deprecat|drop|strip|clean|refactor|rewrite/i);
+  });
+
+  test("a real reason that quotes the phrase still counts", () => {
+    expect(isAutoStubText("Hide 'no reason was stated' rows from the list")).toBe(false);
+  });
+});
 import {
   bannerTone,
   deriveAskedSaid,

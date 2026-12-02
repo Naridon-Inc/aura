@@ -6,6 +6,8 @@ use std::process::Command;
 /// to aid debugging — inspired by Entire CLI's E2E artifact capture.
 struct TestRepo {
     dir: tempfile::TempDir,
+    /// The home every command here runs with (see [`TestRepo::cmd`]).
+    home: tempfile::TempDir,
     /// If true, preserve the temp dir on drop for post-mortem analysis
     keep_on_failure: bool,
 }
@@ -13,46 +15,66 @@ struct TestRepo {
 impl TestRepo {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let home = tempfile::tempdir().expect("Failed to create a home for the test");
         let keep = std::env::var("AURA_E2E_KEEP_REPOS").is_ok();
+        let repo = Self { dir, home, keep_on_failure: keep };
 
-        Command::new("git")
+        repo.cmd("git")
             .args(["init"])
-            .current_dir(dir.path())
+            .current_dir(repo.dir.path())
             .output()
             .expect("git init failed");
 
-        Command::new("git")
+        repo.cmd("git")
             .args(["config", "user.email", "test@aura.test"])
-            .current_dir(dir.path())
+            .current_dir(repo.dir.path())
             .output()
             .expect("git config failed");
 
-        Command::new("git")
+        repo.cmd("git")
             .args(["config", "user.name", "Aura Test"])
-            .current_dir(dir.path())
+            .current_dir(repo.dir.path())
             .output()
             .expect("git config failed");
 
-        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n")
+        std::fs::write(repo.dir.path().join("main.rs"), "fn main() {}\n")
             .expect("Failed to write file");
 
-        Command::new("git")
+        repo.cmd("git")
             .args(["add", "."])
-            .current_dir(dir.path())
+            .current_dir(repo.dir.path())
             .output()
             .expect("git add failed");
 
-        Command::new("git")
+        repo.cmd("git")
             .args(["commit", "-m", "Initial commit", "--no-verify"])
-            .current_dir(dir.path())
+            .current_dir(repo.dir.path())
             .output()
             .expect("git commit failed");
 
-        Self { dir, keep_on_failure: keep }
+        repo
     }
 
     fn path(&self) -> PathBuf {
         self.dir.path().to_path_buf()
+    }
+
+    /// A command run in this repo, as every command in this suite is: with
+    /// a home of its own, so neither `aura` nor the git hooks `aura init`
+    /// installs (which call this very binary) write to the real `~/.aura`,
+    /// start a resident there or report telemetry. Commands run in-process
+    /// (`AURA_RESIDENT=0`; the resident has its own suite), and no watcher
+    /// daemon is started (see [`TestRepo::aura`]).
+    fn cmd(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(self.dir.path())
+            .env("HOME", self.home.path())
+            .env("AURA_RUN_DIR", self.home.path().join("run"))
+            .env("AURA_RESIDENT", "0")
+            .env("AURA_NO_DAEMON", "1")
+            .env("DO_NOT_TRACK", "1")
+            .env_remove("AURA_RESIDENT_CHILD");
+        cmd
     }
 
     /// Run `aura` in this repo. No watcher daemon is ever started: `init`
@@ -63,15 +85,13 @@ impl TestRepo {
     /// every save it sees, so `test_snapshot_guard_detects_unsnapshotted_edits`
     /// failed whenever one got to the file before the assertion did.
     fn aura(&self, args: &[&str]) -> std::process::Output {
-        Command::new(aura_binary())
+        // `cmd` sets AURA_NO_DAEMON: `aura init` otherwise forks a watcher
+        // daemon that outlives the tempdir it was watching. A full suite inits
+        // many repos, so the watchers accumulate — a few hundred resident
+        // processes after a handful of runs — and the one watching *this* repo
+        // races the tests by snapshotting files they are asserting about.
+        self.cmd(aura_binary())
             .args(args)
-            // `aura init` otherwise forks a watcher daemon that outlives the
-            // tempdir it was watching. A full suite inits many repos, so the
-            // watchers accumulate — a few hundred resident processes after a
-            // handful of runs — and the one watching *this* repo races the
-            // tests by snapshotting files they are asserting about.
-            .env("AURA_NO_DAEMON", "1")
-            .current_dir(self.dir.path())
             .output()
             .expect("Failed to run aura")
     }
@@ -85,13 +105,13 @@ impl TestRepo {
     }
 
     fn commit(&self, message: &str) {
-        Command::new("git")
+        self.cmd("git")
             .args(["add", "."])
             .current_dir(self.dir.path())
             .output()
             .expect("git add failed");
 
-        Command::new("git")
+        self.cmd("git")
             .args(["commit", "-m", message, "--no-verify"])
             .current_dir(self.dir.path())
             .output()
@@ -107,13 +127,13 @@ impl TestRepo {
     /// otherwise racing Aura's own checkpointing, and loses whenever the
     /// machine is busy enough for that separate process to win.
     fn commit_without_hooks(&self, message: &str) {
-        Command::new("git")
+        self.cmd("git")
             .args(["add", "."])
             .current_dir(self.dir.path())
             .output()
             .expect("git add failed");
 
-        Command::new("git")
+        self.cmd("git")
             .args([
                 "-c",
                 "core.hooksPath=/dev/null",
@@ -134,7 +154,7 @@ impl TestRepo {
         std::fs::create_dir_all(&artifacts_dir).ok();
 
         // Capture git log
-        if let Ok(output) = Command::new("git")
+        if let Ok(output) = self.cmd("git")
             .args(["log", "--oneline", "-20"])
             .current_dir(self.dir.path())
             .output()
@@ -146,7 +166,7 @@ impl TestRepo {
         }
 
         // Capture git tree state
-        if let Ok(output) = Command::new("git")
+        if let Ok(output) = self.cmd("git")
             .args(["status", "--short"])
             .current_dir(self.dir.path())
             .output()
@@ -158,7 +178,7 @@ impl TestRepo {
         }
 
         // Capture aura status
-        if let Ok(output) = Command::new(aura_binary())
+        if let Ok(output) = self.cmd(aura_binary())
             .args(["status"])
             .current_dir(self.dir.path())
             .output()
@@ -238,12 +258,10 @@ fn run_in_shell(repo: &TestRepo, command: &str) -> std::process::Output {
         Ok(rest) => format!("{}:{rest}", dir.display()),
         Err(_) => dir.display().to_string(),
     };
-    Command::new("sh")
+    repo.cmd("sh")
         .arg("-c")
         .arg(command)
         .env("PATH", path)
-        .env("AURA_NO_DAEMON", "1")
-        .current_dir(repo.path())
         .output()
         .expect("failed to run the handed-back command")
 }
@@ -588,7 +606,7 @@ fn test_capture_context_clears_intent_marker() {
 
     // Run capture-context (this is what the pre-commit hook calls)
     repo.write_file("lib.rs", "pub fn new_fn() -> i32 { 1 }\n");
-    Command::new("git")
+    repo.cmd("git")
         .args(["add", "."])
         .current_dir(repo.path())
         .output()
@@ -620,7 +638,7 @@ fn test_deletion_guard_detects_removed_functions() {
 
     // Now delete one function and stage it
     repo.write_file("api.rs", "pub fn handle() -> String { \"ok\".to_string() }\n");
-    Command::new("git")
+    repo.cmd("git")
         .args(["add", "."])
         .current_dir(repo.path())
         .output()
@@ -686,7 +704,7 @@ fn test_deletion_guard_fix_command_clears_the_gate() {
     // deletion guard as the only thing that can block here, which is what this
     // test is about.
     repo.write_file("api.rs", "pub fn handle() -> String { \"ok\".to_string() }\n");
-    Command::new("git").args(["add", "."]).current_dir(repo.path()).output().unwrap();
+    repo.cmd("git").args(["add", "."]).current_dir(repo.path()).output().unwrap();
     std::fs::create_dir_all(repo.path().join(".aura/snapshots")).ok();
     std::fs::write(repo.path().join(".aura/.intent_logged"), "").unwrap();
     std::fs::write(repo.path().join(".gemini.intent"), "Updated handle to return JSON").unwrap();
@@ -1201,7 +1219,7 @@ fn test_snapshot_guard_detects_unsnapshotted_edits() {
     repo.write_file("service.rs", "pub fn serve() -> bool { false }\n");
 
     // Verify git sees the modification
-    let output = Command::new("git")
+    let output = repo.cmd("git")
         .args(["diff", "--name-only"])
         .current_dir(repo.path())
         .output()
@@ -1309,14 +1327,14 @@ fn the_gate_refuses_a_commit_that_drops_a_protected_symbol() {
     let repo = repo_with_a_protected_token_check();
     overreach(&repo);
 
-    let staged = Command::new("git")
+    let staged = repo.cmd("git")
         .args(["add", "-A"])
         .current_dir(repo.path())
         .output()
         .expect("git add failed");
     assert!(staged.status.success());
 
-    let out = Command::new("git")
+    let out = repo.cmd("git")
         .args(["commit", "-m", "perf(billing): tune retry backoff"])
         .current_dir(repo.path())
         .output()
@@ -1349,7 +1367,7 @@ fn the_gate_refuses_it_just_the_same_when_the_commit_stages_itself() {
     let repo = repo_with_a_protected_token_check();
     overreach(&repo);
 
-    let out = Command::new("git")
+    let out = repo.cmd("git")
         .args(["commit", "-am", "perf(billing): tune retry backoff"])
         .current_dir(repo.path())
         .output()
@@ -1369,7 +1387,7 @@ fn the_gate_refuses_it_just_the_same_when_the_commit_stages_itself() {
         "the refusal should name the symbol that went missing: {said}"
     );
 
-    let landed = Command::new("git")
+    let landed = repo.cmd("git")
         .args(["log", "--oneline", "-1"])
         .current_dir(repo.path())
         .output()

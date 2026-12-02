@@ -1927,8 +1927,11 @@ impl App {
                     .map(|w| std::path::PathBuf::from(&w.path))
                     .unwrap_or_else(|| self.cwd.clone());
                 match config::git_worktree_add(&repo_root, &branch) {
-                    Ok(new_path) => {
-                        self.status = format!("worktree created at {}", new_path.display());
+                    Ok((new_path, warm)) => {
+                        self.status = match warm.line() {
+                            Some(line) => format!("worktree created at {} · {line}", new_path.display()),
+                            None => format!("worktree created at {}", new_path.display()),
+                        };
                         self.worktrees = config::git_worktrees(&repo_root);
                         return Task::done(Message::SwitchWorktree(new_path));
                     }

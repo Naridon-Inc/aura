@@ -57,6 +57,8 @@ fn ask(app: &AppHandle, channel: &str, prompt_id: &str, tool: &str, input: Value
         tool_name: tool.to_string(),
         input,
         ts: chrono::Utc::now().timestamp(),
+        cwd: None,
+        reason: None,
     };
     let rx = app.state::<PermissionRegistry>().enqueue(meta.clone());
     emit_prompt(app, &meta);

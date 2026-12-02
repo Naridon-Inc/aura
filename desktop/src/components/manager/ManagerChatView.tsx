@@ -111,6 +111,7 @@ import {
 } from "./chat/StreamingBlocks";
 import { isAskUserTool, isAuraUxBash } from "./chat/toolDescribe";
 import { ChatEmptyState } from "./chat/ChatEmptyState";
+import { createStopGate } from "./stopGate";
 import { ChatStarters } from "./chat/ChatStarters";
 import { ChatFind } from "./chat/ChatFind";
 import { TurnErrorBoundary } from "./chat/TurnErrorBoundary";
@@ -523,6 +524,7 @@ export function ManagerChatView({ session }: Props) {
   // clobbers lastExitRef to "stop", so a dedicated ref is what carries intent
   // across the interrupt). Cleared by the drain the instant it re-sends.
   const steerPendingRef = useRef(false);
+  const stopGateRef = useRef(createStopGate());
   // The mode steering directive is a STANDING instruction, not a per-message
   // one — once the brain is told "AUTO MODE", it keeps the conversation's full
   // history, so repeating the bracketed block on every turn is noise (and it
@@ -794,8 +796,20 @@ export function ManagerChatView({ session }: Props) {
           // let the queue drain a follow-up over the pending question.
           lastExitRef.current = "question";
           setStreamBlocks([]);
-          setBusy(false);
+          if (!stopGateRef.current.stopping()) setBusy(false);
+        } else if (d.kind === "stopped") {
+          stopGateRef.current.stopped();
         } else if (d.kind === "done") {
+          const end = stopGateRef.current.done();
+          if (end === "wait") return;
+          if (end === "stopped") {
+            // Not a clean end: the queue holds, unless this was a steer.
+            lastExitRef.current = "stop";
+            clearManagerTurnInFlight(session.id);
+            setStreamBlocks([]);
+            setBusy(false);
+            return;
+          }
           // The legacy backend emits Done after EVERY terminal state (clean
           // finish, but ALSO trailing an Error or a QuestionAsked). So Done is
           // NOT a reliable "clean" marker — we don't touch lastExitRef here.
@@ -809,7 +823,7 @@ export function ManagerChatView({ session }: Props) {
         } else if (d.kind === "error") {
           lastExitRef.current = "error";
           setError(d.message);
-          setBusy(false);
+          if (!stopGateRef.current.stopping()) setBusy(false);
         }
       });
       if (cancelled && unlisten) {
@@ -924,13 +938,13 @@ export function ManagerChatView({ session }: Props) {
           // phantom "Working…" for a turn that already finished.
           clearManagerTurnInFlight(session.id);
           setStreamBlocks([]);
-          setBusy(false);
+          if (!stopGateRef.current.stopping()) setBusy(false);
           announceTurnEnd(session.id);
         } else if (c.kind === "error") {
           lastExitRef.current = "error";
           clearManagerTurnInFlight(session.id);
           setError(c.message);
-          setBusy(false);
+          if (!stopGateRef.current.stopping()) setBusy(false);
         }
       });
       if (cancelled && unlisten) {
@@ -1174,6 +1188,7 @@ export function ManagerChatView({ session }: Props) {
     // inherited marker for the newly-bound session.
     ownTurnRef.current = false;
     sawLiveChunkRef.current = false;
+    stopGateRef.current.reset();
     setBusy(isManagerTurnInFlight(session.id));
     // Re-bind the live blocks to the newly-selected session. This both restores
     // the incoming session's in-flight turn and stops the OUTGOING session's
@@ -1209,7 +1224,7 @@ export function ManagerChatView({ session }: Props) {
       // Retire the restored blocks with the marker — the settled turn now owns
       // this prose, and leaving them would paint the same reply twice.
       setStreamBlocks([]);
-      setBusy(false);
+      if (!stopGateRef.current.stopping()) setBusy(false);
     }
   }, [session.id, session.chat, hasStreamBlocks]);
 
@@ -1659,7 +1674,7 @@ export function ManagerChatView({ session }: Props) {
         // invoke rejected) — no detached run exists, so retire the marker.
         clearManagerTurnInFlight(session.id);
         setError(e instanceof Error ? e.message : String(e));
-        setBusy(false);
+        if (!stopGateRef.current.stopping()) setBusy(false);
         // AURA-1296 — nothing was persisted, so the words are only here. Keep
         // them, with the settings they were sent under, for Restart and resend.
         setUndelivered({
@@ -1728,6 +1743,17 @@ export function ManagerChatView({ session }: Props) {
     [],
   );
 
+  // Legacy route: the stream's `stopped` + `done` end the turn, see stopGate.
+  const stopLegacyTurn = useCallback(() => {
+    if (!stopGateRef.current.begin()) return;
+    void api.managerCancel(session.id).catch(() => {
+      // Nothing was stopped, so no event is coming.
+      stopGateRef.current.reset();
+      setStreamBlocks([]);
+      setBusy(false);
+    });
+  }, [session.id, setStreamBlocks]);
+
   // Halt the in-flight turn. Shared by the composer's Stop button and the
   // stall watchdog's Stop, so both paths cancel identically.
   const stopTurn = useCallback(() => {
@@ -1735,11 +1761,13 @@ export function ManagerChatView({ session }: Props) {
     // next message (the bug was Stop advancing the queue instead of halting).
     // The queue itself is preserved, not cleared.
     lastExitRef.current = "stop";
+    // The last word: a redirect asked for before it stays parked in the queue.
+    steerPendingRef.current = false;
     // #294 — preserve what already printed. The native path's backend Drop
     // guard persists the partial turn and emits End{interrupted}, whose
     // handler retires the live blocks AND drops an "Interrupted" marker — so we
     // must NOT wipe streamBlocks here (that's what made printed output
-    // vanish). The legacy path has no such guard, so we keep its old reset.
+    // vanish). The legacy path saves it too, then says the turn is over.
     // Explicit Stop — retire the in-flight marker on both paths (the
     // interrupted End may arrive after the surface is already gone, so don't
     // rely on the chunk handler alone to clear it).
@@ -1748,11 +1776,9 @@ export function ManagerChatView({ session }: Props) {
       void api.brainChatCancel(session.id).catch(() => {});
       setBusy(false);
     } else {
-      void api.managerCancel(session.id).catch(() => {});
-      setBusy(false);
-      setStreamBlocks([]);
+      stopLegacyTurn();
     }
-  }, [session.id]);
+  }, [session.id, stopLegacyTurn]);
 
   // Steer — redirect the running turn instead of waiting for it to finish.
   // (⌘↵, or plain ↵ when the follow-up pref is "steer".) Idle steers are just
@@ -1828,13 +1854,12 @@ export function ManagerChatView({ session }: Props) {
           setBusy(false);
         }, 2000);
       } else {
-        // Legacy/PTY path emits no End — flip busy here so the drain fires.
-        void api.managerCancel(session.id).catch(() => {});
-        setStreamBlocks([]);
-        setBusy(false);
+        // Legacy: the drain fires on the stream's end, which the backend
+        // sends only once Stop can no longer reach the redirected turn.
+        stopLegacyTurn();
       }
     },
-    [busy, send, session.id],
+    [busy, send, session.id, stopLegacyTurn],
   );
 
   const removeQueued = useCallback(
@@ -1939,7 +1964,7 @@ export function ManagerChatView({ session }: Props) {
       } catch (e) {
         lastExitRef.current = "error";
         setError(e instanceof Error ? e.message : String(e));
-        setBusy(false);
+        if (!stopGateRef.current.stopping()) setBusy(false);
       }
     },
     [busy, session.id],

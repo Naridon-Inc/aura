@@ -417,6 +417,20 @@ function prerollHistory(pre: PrerollTurn[]): HudTurn[] {
   return turns.slice(-HISTORY_MAX);
 }
 
+/** What a roster says, as one string: two rosters with the same key render
+ *  the same HUD. */
+export function rosterKey(roster: HudAgentEntry[]): string {
+  return roster.map((r) => `${r.key}\u0001${r.label}\u0001${r.agentId}\u0001${r.status}`).join("\u0002");
+}
+
+/** `value` as it was when `key` last changed — the same object, so memos and
+ *  effects keyed on it don't re-run for a lookalike. */
+function useSameWhile<T>(value: T, key: string): T {
+  const held = useRef<{ key: string; value: T } | null>(null);
+  if (held.current === null || held.current.key !== key) held.current = { key, value };
+  return held.current.value;
+}
+
 export function HudPublisher({ projectRoot }: { projectRoot: string | null }): null {
   const editor = useEditorStore();
   // Only an agent tab in the ACTIVE project counts as "what you're on". The
@@ -490,7 +504,7 @@ export function HudPublisher({ projectRoot }: { projectRoot: string | null }): n
   // The active project's fleet: each open agent tab IN THIS PROJECT + the
   // ambient native chat. Foreign-project tabs are excluded so the roster, the
   // per-status counts, and the glance all stay scoped to the project you're in.
-  const roster: HudAgentEntry[] = editor.agentTabs
+  const rosterNow: HudAgentEntry[] = editor.agentTabs
     .filter((t) => projectRoot && sameRoot(t.repoRoot, projectRoot))
     .map((t) => ({
       key: t.sessionId,
@@ -499,13 +513,17 @@ export function HudPublisher({ projectRoot }: { projectRoot: string | null }): n
       status: tabStatus(t, streamStates, ptyStatuses),
     }));
   if (resolvedNativeSid && projectRoot) {
-    roster.push({
+    rosterNow.push({
       key: nativeKey(projectRoot),
       label: "Aura",
       agentId: "aura-manager",
       status: nativeStatusKind(ambientSession, ambientBusy).status,
     });
   }
+  // The fleet maps are built fresh on every render, so the roster is held to
+  // what it says: the same entries keep the same array, and nothing below it
+  // is redone for a render that changed nothing.
+  const roster = useSameWhile(rosterNow, rosterKey(rosterNow));
 
   // Which entry the glance shows: the session you're in by default; auto-jump to
   // an agent that needs you (asking / errored) when you aren't already on one;
@@ -543,78 +561,109 @@ export function HudPublisher({ projectRoot }: { projectRoot: string | null }): n
 
   const projects = useMemo(() => readProjects(projectRoot), [projectRoot]);
 
-  let state: HudState;
-  // The un-summarised body for the SHOWN conversation, stashed for the HUD's
-  // full-response reader (delivered on request, not in the steady snapshot).
-  let full: { user: string; agent: string } = { user: "", agent: "" };
-  // The recent turn thread, for the sidebar's scrollable history. Empty for a
-  // PTY agent (its history lives on disk) → the request handler fetches preroll.
-  let history: HudTurn[] = [];
-  if (shownTab) {
-    const target = {
-      kind: "agent" as const,
-      agentId: shownTab.agentId,
-      agentLabel: shownTab.agentLabel,
-      repoRoot: shownTab.repoRoot,
-      mode: shownTab.mode,
-      sessionId: shownTab.sessionId,
-    };
-    if (shownIsStream) {
-      const { user, agent } = streamMessages(stream.events, stream.running);
-      const { status, statusText } = streamStatus(stream.events, stream.running);
-      full = streamFull(stream.events);
-      history = streamHistory(stream.events);
-      state = { target, title: shownTab.agentLabel, status, statusText, lastUser: user, lastAgent: agent, canSend: true, projects, activeRoot: projectRoot, agents: roster, shownKey };
+  // The conversation is read once per new snapshot of it, not once per
+  // render: this component re-renders on every editor and fleet change, and
+  // most of those leave the shown chat exactly as it was.
+  const streamView = useMemo(
+    () =>
+      shownIsStream
+        ? {
+            messages: streamMessages(stream.events, stream.running),
+            status: streamStatus(stream.events, stream.running),
+            full: streamFull(stream.events),
+            history: streamHistory(stream.events),
+          }
+        : null,
+    [shownIsStream, stream.events, stream.running],
+  );
+  const nativeView = useMemo(
+    () =>
+      !shownTab && ambientSession
+        ? {
+            messages: nativeMessages(ambientSession),
+            status: nativeStatusKind(ambientSession, ambientBusy),
+            full: nativeFull(ambientSession),
+            history: nativeHistory(ambientSession),
+          }
+        : null,
+    [shownTab, ambientSession, ambientBusy],
+  );
+
+  const { state, full, history } = useMemo(() => {
+    let state: HudState;
+    // The un-summarised body for the SHOWN conversation, stashed for the HUD's
+    // full-response reader (delivered on request, not in the steady snapshot).
+    let full: { user: string; agent: string } = { user: "", agent: "" };
+    // The recent turn thread, for the sidebar's scrollable history. Empty for a
+    // PTY agent (its history lives on disk) → the request handler fetches preroll.
+    let history: HudTurn[] = [];
+    if (shownTab) {
+      const target = {
+        kind: "agent" as const,
+        agentId: shownTab.agentId,
+        agentLabel: shownTab.agentLabel,
+        repoRoot: shownTab.repoRoot,
+        mode: shownTab.mode,
+        sessionId: shownTab.sessionId,
+      };
+      if (shownIsStream) {
+        const { user, agent } = streamView!.messages;
+        const { status, statusText } = streamView!.status;
+        full = streamView!.full;
+        history = streamView!.history;
+        state = { target, title: shownTab.agentLabel, status, statusText, lastUser: user, lastAgent: agent, canSend: true, projects, activeRoot: projectRoot, agents: roster, shownKey };
+      } else {
+        const phrase = liveActivityText(evt.title, evt.last);
+        const d = ptyDerive(evt.status, phrase);
+        const st = evt.status;
+        if (st.kind === "success") full = { user: st.query ?? "", agent: st.response ?? "" };
+        else if (st.kind === "blocked") full = { user: "", agent: st.summary ?? "" };
+        state = { target, title: shownTab.agentLabel, status: d.status, statusText: d.statusText, lastUser: d.user, lastAgent: d.agent, canSend: true, projects, activeRoot: projectRoot, agents: roster, shownKey };
+      }
+    } else if (ambientSession && nativeView) {
+      const { user, agent } = nativeView.messages;
+      const { status, statusText } = nativeView.status;
+      full = nativeView.full;
+      history = nativeView.history;
+      // When the session is waiting on the user, the glance should show the
+      // QUESTION being asked — it lives on `pending_question`, not necessarily as a
+      // manager turn in the chat log, so without this the "Needs you" pill is blank.
+      const pendingQ = ambientSession.pending_question?.question?.trim();
+      const lastAgent =
+        status === "awaiting_input" && pendingQ
+          ? { text: trim(pendingQ), at: nowSec() }
+          : agent;
+      state = {
+        target: projectRoot ? { kind: "native", repoRoot: projectRoot } : null,
+        title: "Aura",
+        status,
+        statusText,
+        lastUser: user,
+        lastAgent,
+        // A send with no target and no project root is dropped on the floor
+        // by App's hud:send handler (`if (root)` with no else) — the HUD's
+        // composer took the text, cleared itself and nothing happened. This
+        // is the condition the composer's canSend guard was always meant to
+        // carry; it just shipped hardcoded true everywhere.
+        canSend: !!projectRoot,
+        projects,
+        activeRoot: projectRoot,
+        agents: roster,
+        shownKey,
+      };
     } else {
-      const phrase = liveActivityText(evt.title, evt.last);
-      const d = ptyDerive(evt.status, phrase);
-      const st = evt.status;
-      if (st.kind === "success") full = { user: st.query ?? "", agent: st.response ?? "" };
-      else if (st.kind === "blocked") full = { user: "", agent: st.summary ?? "" };
-      state = { target, title: shownTab.agentLabel, status: d.status, statusText: d.statusText, lastUser: d.user, lastAgent: d.agent, canSend: true, projects, activeRoot: projectRoot, agents: roster, shownKey };
+      state = {
+        ...HUD_IDLE_STATE,
+        target: projectRoot ? { kind: "native", repoRoot: projectRoot } : null,
+        canSend: !!projectRoot,
+        projects,
+        activeRoot: projectRoot,
+        agents: roster,
+        shownKey,
+      };
     }
-  } else if (ambientSession) {
-    const { user, agent } = nativeMessages(ambientSession);
-    const { status, statusText } = nativeStatusKind(ambientSession, ambientBusy);
-    full = nativeFull(ambientSession);
-    history = nativeHistory(ambientSession);
-    // When the session is waiting on the user, the glance should show the
-    // QUESTION being asked — it lives on `pending_question`, not necessarily as a
-    // manager turn in the chat log, so without this the "Needs you" pill is blank.
-    const pendingQ = ambientSession.pending_question?.question?.trim();
-    const lastAgent =
-      status === "awaiting_input" && pendingQ
-        ? { text: trim(pendingQ), at: nowSec() }
-        : agent;
-    state = {
-      target: projectRoot ? { kind: "native", repoRoot: projectRoot } : null,
-      title: "Aura",
-      status,
-      statusText,
-      lastUser: user,
-      lastAgent,
-      // A send with no target and no project root is dropped on the floor
-      // by App's hud:send handler (`if (root)` with no else) — the HUD's
-      // composer took the text, cleared itself and nothing happened. This
-      // is the condition the composer's canSend guard was always meant to
-      // carry; it just shipped hardcoded true everywhere.
-      canSend: !!projectRoot,
-      projects,
-      activeRoot: projectRoot,
-      agents: roster,
-      shownKey,
-    };
-  } else {
-    state = {
-      ...HUD_IDLE_STATE,
-      target: projectRoot ? { kind: "native", repoRoot: projectRoot } : null,
-      canSend: !!projectRoot,
-      projects,
-      activeRoot: projectRoot,
-      agents: roster,
-      shownKey,
-    };
-  }
+    return { state, full, history };
+  }, [shownTab, shownIsStream, streamView, evt.status, evt.last, evt.title, ambientSession, nativeView, projects, projectRoot, roster, shownKey]);
 
   // Broadcast on every meaningful change (deduped by serialised value).
   const lastJson = useRef<string>("");

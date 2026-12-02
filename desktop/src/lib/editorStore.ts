@@ -1250,7 +1250,13 @@ let state: State = {
   codeSubPill: readCodeSubPill(),
 };
 
+// Bumped by every emit, so the hook's memoized answer below changes exactly
+// when subscribers are told something changed — including the emits that move
+// another workspace's parked tabs without touching `state`.
+let emitRev = 0;
+
 function emit() {
+  emitRev += 1;
   subs.forEach((fn) => fn());
 }
 
@@ -2281,7 +2287,25 @@ export function useEditorStore(): State & {
     };
   }, []);
 
-  return {
+  return editorView();
+}
+
+// What `useEditorStore` returns, built once per emit rather than once per
+// render. It used to be a fresh object on every render of every caller, so an
+// effect keyed on it re-ran whenever its component re-rendered for any reason
+// at all — App alone has a dozen, one of them re-registering an event listener.
+type EditorView = ReturnType<typeof useEditorStore>;
+let view: EditorView | null = null;
+let viewFor: State | null = null;
+let viewRev = -1;
+
+/** The editor as callers see it: the same object until the store emits.
+ *  Exported for tests. */
+export function editorView(): EditorView {
+  if (view && viewFor === state && viewRev === emitRev) return view;
+  viewFor = state;
+  viewRev = emitRev;
+  view = {
     ...state,
     open: openFile,
     close: closeFile,
@@ -2409,6 +2433,7 @@ export function useEditorStore(): State & {
     setSidebarTab,
     setCodeSubPill,
   };
+  return view;
 }
 
 export function setSidebarTab(tab: "sessions" | "code") {

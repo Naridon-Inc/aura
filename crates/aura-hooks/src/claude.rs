@@ -110,7 +110,15 @@ const AURA_ENTRIES: &[(&str, &str, Option<&str>)] = &[
 /// registered at all — before it, the only record that a Task-tool worker had
 /// run was a directory of transcripts on the person's own disk that nothing
 /// ever opened, so every sub-agent's edits reached the console anonymous.
-const SCRIPTS_REV: u32 = 3;
+/// 4 is the generation that checks as you go: `PostToolUse` ends by piping the
+/// payload to `aura checks hook` and passing its answer (the callers an edit
+/// broke, and what the covering tests found) back to Claude.
+/// 5 is the generation that stays silent when Aura has no opinion. `PreToolUse`
+/// used to fill that silence with "allow", which skipped Claude's own
+/// permission prompt; an older binary must not be able to stage that back.
+/// 6 is the generation that logs the kind of a shell command and never its
+/// text, which can hold tokens and is committed with the intent log.
+const SCRIPTS_REV: u32 = 6;
 
 /// Where the staged scripts live. Matched on as a substring when deciding
 /// whether a hook entry is one of ours, so it must stay stable across
@@ -349,6 +357,16 @@ mod tests {
                 .find(|(name, _)| *name == "on-post-tool-use.sh")
                 .expect("the post-tool-use hook is staged")
                 .1
+        }
+
+        #[test]
+        fn claude_hears_what_an_edit_broke_and_the_hook_still_never_fails() {
+            let body = post_tool_use();
+            let ask = body.rfind("| aura checks hook").expect("the hook asks aura what the edit broke");
+            assert!(body[..ask].contains(r#"[ "$AGENT" = "Claude" ]"#), "cursor doesn't read the answer");
+            assert!(body.trim_end().ends_with("exit 0"), "an old aura without the command must not fail the hook");
+            let after = &body[ask..];
+            assert!(!after.contains(" &\n"), "the answer must be printed before the hook exits");
         }
 
         #[test]

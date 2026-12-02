@@ -36,6 +36,10 @@ pub struct CloudRunner {
     /// machines at once with no way to say which was which.
     #[serde(default)]
     pub org_id: Option<String>,
+    /// The project it is filed under, when it answers only that one. A new
+    /// workspace on that project goes to this computer instead of the org's.
+    #[serde(default)]
+    pub repo_id: Option<String>,
     /// Friendly board name, e.g. `aura-runner`.
     pub name: String,
     /// Which agent CLIs this box can run (`["claude"]`, …).
@@ -90,6 +94,135 @@ pub async fn cloud_runners() -> Result<Vec<CloudRunner>, String> {
     let token = cloud_token(&creds).ok_or_else(|| "not signed in to Aura cloud".to_string())?;
     let origin = cloud_origin(&creds);
     fetch(&origin, &token, None, active_org(&creds).id.as_deref()).await
+}
+
+/// `DELETE /api/v2/runners/{id}` — take a computer off the org's board.
+///
+/// For the registrations that never came up and the boxes that are long gone:
+/// they sit on the board as offline rows nobody can use. The server keeps the
+/// row for its record of who worked where and voids its token, so the box can
+/// never answer on that registration again — a computer that should come back
+/// joins again. Only an admin may remove one, except a personal computer,
+/// which its owner may; the refusal says so in words.
+#[tauri::command]
+pub async fn cloud_runner_remove(id: String) -> Result<(), String> {
+    let id = runner_id(&id).ok_or_else(|| "That isn't a computer on your board.".to_string())?;
+    let creds = read_credentials().map_err(|e| e.to_string())?;
+    let token = cloud_token(&creds).ok_or_else(|| "not signed in to Aura cloud".to_string())?;
+    let url = format!("{}/api/v2/runners/{id}", cloud_origin(&creds));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("client build: {e}"))?;
+    let resp = client
+        .delete(&url)
+        .bearer_auth(token)
+        .org_scoped()
+        .send()
+        .await
+        .map_err(|e| format!("DELETE {url}: {e}"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(remove_refused(status.as_u16()))
+}
+
+/// File a computer under one project, or take it off with `None`.
+///
+/// That project's new workspaces then go to this computer, and the computer
+/// answers that project alone. The same people who may remove it may file it.
+#[tauri::command]
+pub async fn cloud_runner_file(id: String, repo_id: Option<String>) -> Result<(), String> {
+    let id = runner_id(&id).ok_or_else(|| "That isn't a computer on your board.".to_string())?;
+    let repo = match repo_id.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => Some(runner_id(r).ok_or_else(|| "That isn't one of your projects.".to_string())?),
+        None => None,
+    };
+    change_runner(id, serde_json::json!({ "repo_id": repo }), file_refused).await
+}
+
+/// Call a computer something else, for everyone in the organization.
+///
+/// A computer joins under its machine's own name (`c02`, "Sam's MacBook
+/// Pro"); this is the name the board and every place picker show from now
+/// on. Only the name is sent, so the project it answers stays as it was.
+#[tauri::command]
+pub async fn cloud_runner_rename(id: String, name: String) -> Result<(), String> {
+    let id = runner_id(&id).ok_or_else(|| "That isn't a computer on your board.".to_string())?;
+    let name = computer_name(&name).ok_or_else(|| rename_refused(400))?;
+    change_runner(id, serde_json::json!({ "name": name }), rename_refused).await
+}
+
+/// `PATCH` one computer on the board; a refusal is put in words by `refused`.
+async fn change_runner(id: &str, body: serde_json::Value, refused: fn(u16) -> String) -> Result<(), String> {
+    let creds = read_credentials().map_err(|e| e.to_string())?;
+    let token = cloud_token(&creds).ok_or_else(|| "not signed in to Aura cloud".to_string())?;
+    let url = format!("{}/api/v2/runners/{id}", cloud_origin(&creds));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("client build: {e}"))?;
+    let resp = client
+        .patch(&url)
+        .bearer_auth(token)
+        .org_scoped()
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("PATCH {url}: {e}"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(refused(status.as_u16()))
+}
+
+/// The longest name a computer may carry, in characters (the server's limit).
+const NAME_MAX: usize = 60;
+
+/// A name the board will keep: trimmed, 1 to [`NAME_MAX`] characters, one line.
+fn computer_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    let chars = name.chars().count();
+    ((1..=NAME_MAX).contains(&chars) && !name.chars().any(char::is_control)).then(|| name.to_string())
+}
+
+/// Why the board kept a computer's old name.
+fn rename_refused(status: u16) -> String {
+    match status {
+        400 => format!("A computer's name is 1 to {NAME_MAX} characters on one line."),
+        401 => "You're signed out of Aura. Sign in again, then rename it.".into(),
+        403 => "Only an admin of this organization can rename a computer someone else connected.".into(),
+        404 => "That computer isn't on this organization's board any more.".into(),
+        s => format!("The board kept its old name (HTTP {s}). Try again in a moment."),
+    }
+}
+
+/// Why the board kept a computer where it was.
+fn file_refused(status: u16) -> String {
+    match status {
+        401 => "You're signed out of Aura. Sign in again, then pick its project.".into(),
+        403 => "Only an admin of this organization can pick the project for a computer someone else connected.".into(),
+        404 => "That computer or project isn't in this organization any more.".into(),
+        s => format!("The board didn't change it (HTTP {s}). Try again in a moment."),
+    }
+}
+
+/// A registry id as it may go into a path: a UUID, nothing else.
+fn runner_id(raw: &str) -> Option<&str> {
+    let id = raw.trim();
+    (id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then_some(id)
+}
+
+/// Why the board kept a computer, in the words a person acts on.
+fn remove_refused(status: u16) -> String {
+    match status {
+        401 => "You're signed out of Aura. Sign in again, then remove it.".into(),
+        403 => "Only an admin of this organization can remove a computer someone else connected.".into(),
+        404 => "That computer isn't on this organization's board.".into(),
+        s => format!("The board didn't remove it (HTTP {s}). Try again in a moment."),
+    }
 }
 
 /// The board of one named org, whichever org the app is acting as.
@@ -176,6 +309,59 @@ fn in_org(runners: Vec<CloudRunner>, org_id: Option<&str>) -> Vec<CloudRunner> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_registry_id_goes_into_the_remove_path() {
+        assert_eq!(
+            runner_id(" 84b64b33-1c2d-4e5f-8a9b-0c1d2e3f4a5b "),
+            Some("84b64b33-1c2d-4e5f-8a9b-0c1d2e3f4a5b")
+        );
+        assert_eq!(runner_id("../orgs/x"), None);
+        assert_eq!(runner_id("84b64b33-1c2d-4e5f-8a9b-0c1d2e3f4a5b/x"), None);
+        assert_eq!(runner_id(""), None);
+    }
+
+    #[test]
+    fn a_refused_remove_says_who_may_do_it() {
+        assert!(remove_refused(403).contains("admin"));
+        assert!(remove_refused(401).contains("Sign in"));
+        assert!(remove_refused(500).contains("500"));
+    }
+
+    #[test]
+    fn a_refused_filing_says_who_may_do_it() {
+        assert!(file_refused(403).contains("Only an admin"));
+        assert!(file_refused(404).contains("isn't in this organization"));
+        assert!(file_refused(500).contains("HTTP 500"));
+    }
+
+    #[test]
+    fn a_name_is_trimmed_and_kept_to_one_short_line() {
+        assert_eq!(computer_name("  MixRank box ").as_deref(), Some("MixRank box"));
+        assert_eq!(computer_name("   "), None);
+        assert_eq!(computer_name("two\nlines"), None);
+        assert_eq!(computer_name(&"a".repeat(NAME_MAX)).map(|n| n.chars().count()), Some(NAME_MAX));
+        assert_eq!(computer_name(&"\u{e9}".repeat(NAME_MAX + 1)), None);
+    }
+
+    #[test]
+    fn a_refused_rename_says_why() {
+        assert!(rename_refused(400).contains("1 to 60 characters"));
+        assert!(rename_refused(403).contains("Only an admin"));
+        assert!(rename_refused(404).contains("isn't on this organization's board"));
+        assert!(rename_refused(502).contains("HTTP 502"));
+    }
+
+    #[test]
+    fn a_runner_row_carries_the_project_it_is_filed_under() {
+        let row: CloudRunner = serde_json::from_str(
+            r#"{"id":"r","name":"c02","repo_id":"f5147393-f82d-4501-a3d4-635b21377aa6","online":true}"#,
+        )
+        .unwrap();
+        assert_eq!(row.repo_id.as_deref(), Some("f5147393-f82d-4501-a3d4-635b21377aa6"));
+        let bare: CloudRunner = serde_json::from_str(r#"{"id":"r","name":"c02"}"#).unwrap();
+        assert!(bare.repo_id.is_none(), "an older server's row still reads");
+    }
 
     /// The registry row we actually get back, trimmed to one live + one that
     /// was registered and never started.

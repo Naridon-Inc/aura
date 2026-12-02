@@ -534,8 +534,9 @@ pub async fn agent_guard_self_heal_nudge(
     all_rels.extend(deleted.iter().cloned());
 
     // (1) Auto-log a covering intent for these files. Resolve the live Claude
-    // session first so the row carries BOTH a durable link to the conversation
-    // AND its actual prompt as the reason. The guard only fires while an agent
+    // session first so the row carries a durable link to the conversation. The
+    // prompt stays in that local transcript: this log is committed with the
+    // repo, so it never gets a copy. The guard only fires while an agent
     // is actively editing, so the freshest transcript IS this session's
     // (see newest_session_id_for_repo).
     let prompt_root = repo_root.clone();
@@ -559,20 +560,24 @@ pub async fn agent_guard_self_heal_nudge(
     })
     .await;
 
-    // The "why": the user's own words from this session, captured at edit time
-    // so a file an external CLI touched no longer reads "no notes mention this
-    // file" until a commit runs. When the transcript has no readable prompt yet
+    // The "why", captured at edit time so a file an external CLI touched no
+    // longer reads "no notes mention this file" until a commit runs. It is
+    // never the person's words. When the transcript has no readable prompt yet
     // we fall back to an honest, plain-language line — never the old
     // "[auto] … backfill pending" text, which is engineer jargon that surfaced
     // verbatim in the non-engineer-facing "why" column.
     // Resolve the "why", best source first:
-    //   1. the live session's own prompt — the actual ask, most truthful;
+    //   1. the live session has a prompt — link to it by session id and say
+    //      that nobody stated a reason (the prompt itself stays local);
     //   2. Aura's own brain reading the diff — the "if the agent didn't log
     //      intent, we do it with our brain" path, so a change never lands as
     //      a hollow, meaningless flag;
     //   3. an honest last-resort stub when even the brain can't be reached.
     let (stub_intent, stub_source) = match session_prompt {
-        Some(reason) => (reason, "session_prompt"),
+        Some(_) => (
+            format!("{agent_id} edited files after a message; no reason was stated"),
+            "session_prompt",
+        ),
         None => match brain_infer_intent(&repo_root, &all_rels).await {
             Some(line) => (line, "brain_inferred"),
             None => (
@@ -586,7 +591,7 @@ pub async fn agent_guard_self_heal_nudge(
     };
     // A brain-inferred line is a real reason too — only the bare stub counts
     // as "not captured" for the backfill note's wording.
-    let captured_reason = stub_source != "guard_auto_stub";
+    let captured_reason = stub_source == "brain_inferred";
     let stub_changeset = crate::cmd_aura::IntentChangeset {
         files: all_rels
             .iter()
@@ -620,7 +625,7 @@ pub async fn agent_guard_self_heal_nudge(
         .join("agent_pending_backfill.json");
     let ask = if captured_reason {
         format!(
-            "aura-guard bound this session's prompt as the reason for {} file(s). \
+            "aura-guard wrote a reason for {} file(s) by reading the change. \
             If a more specific one-line reason fits these exact changes, {} to \
             refine it. Files: {}",
             files.len(),
@@ -629,8 +634,8 @@ pub async fn agent_guard_self_heal_nudge(
         )
     } else {
         format!(
-            "aura-guard logged a covering reason for {} file(s) but couldn't read \
-            this session's prompt yet. When you have a moment, {} with the real \
+            "aura-guard logged a covering row for {} file(s) without a reason: \
+            nobody stated one. When you have a moment, {} with the real \
             one-line reason for these changes. Files: {}",
             files.len(),
             backfill_instruction(),
@@ -968,6 +973,7 @@ async fn brain_infer_intent(repo_root: &str, rels: &[String]) -> Option<String> 
         cwd: String::new(),
         machine_id: None,
         linked_dirs: Vec::new(),
+        permission_session: None,
     };
 
     let text = match tokio::time::timeout(

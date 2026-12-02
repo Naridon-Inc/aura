@@ -362,10 +362,9 @@ impl Place {
     pub async fn sh(&self, command: &str, wait: Duration) -> Result<Output, String> {
         match self {
             Place::Here { root } => {
-                let fut = tokio::process::Command::new("sh")
-                    .args(["-c", command])
-                    .current_dir(crate::spawn_dir::safe_spawn_dir(root))
-                    .output();
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.args(["-c", command]).current_dir(crate::spawn_dir::safe_spawn_dir(root));
+                let fut = output_here(&mut cmd);
                 match tokio::time::timeout(wait, fut).await {
                     Ok(Ok(o)) => Ok(Output {
                         code: o.status.code().unwrap_or(-1),
@@ -397,12 +396,11 @@ impl Place {
     pub async fn aura(&self, args: &[&str], wait: Duration) -> Result<Output, String> {
         match self {
             Place::Here { root } => {
-                let fut = tokio::process::Command::new(
+                let mut cmd = tokio::process::Command::new(
                     crate::agent_event_listener::resolve_aura_bin(),
-                )
-                .args(args)
-                .current_dir(crate::spawn_dir::safe_spawn_dir(root))
-                .output();
+                );
+                cmd.args(args).current_dir(crate::spawn_dir::safe_spawn_dir(root));
+                let fut = output_here(&mut cmd);
                 match tokio::time::timeout(wait, fut).await {
                     Ok(Ok(o)) => Ok(Output {
                         code: o.status.code().unwrap_or(-1),
@@ -1178,6 +1176,19 @@ fn timed_out(what: &str, wait: Duration) -> String {
     format!("Timed out after {}s: {what}", wait.as_secs())
 }
 
+/// Run a child here to its end. Dropped before that, by Stop or by a timeout,
+/// it takes what the child started along instead of leaving it running.
+async fn output_here(cmd: &mut tokio::process::Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(false);
+    crate::child_reaper::own_process_group(cmd);
+    let child = cmd.spawn()?;
+    let mut tree = crate::child_reaper::TreeGuard::named(child.id(), "local command");
+    let out = child.wait_with_output().await;
+    tree.disarm();
+    out
+}
+
 /// `cd` first, then hand the command to a shell over there.
 ///
 /// Two things are load-bearing. The command is quoted whole, so a pipeline, a
@@ -1375,6 +1386,39 @@ mod tests {
         let p = Place::resolve("/Users/me/proj", Some("nobody@nowhere:/x"));
         assert!(!p.is_remote());
         assert_eq!(p.root(), "/Users/me/proj");
+    }
+
+    // One runtime for the wait as well: the teardown runs on its blocking
+    // pool, and dropping a runtime discards what is still queued there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_command_given_up_on_takes_what_it_started_along() {
+        let dir = std::env::temp_dir().join(format!("aura-place-sh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = Place::resolve(dir.to_string_lossy(), None);
+
+        let e = here
+            .sh("sleep 30 & echo $! > child; wait", Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("Timed out after 3s:"), "{e}");
+        let child: u32 = std::fs::read_to_string(dir.join("child"))
+            .expect("the command never started its child")
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..500 {
+            if !crate::child_reaper::alive(child) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let left = crate::child_reaper::alive(child);
+        if left {
+            crate::child_reaper::terminate_tree(child);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!left, "still running after the timeout");
     }
 
     #[test]

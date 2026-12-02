@@ -112,7 +112,12 @@ fn branch_of(repo_root: &Path) -> Option<String> {
 /// A short timeout on purpose: this runs inline with `aura log-intent`, which
 /// a post-tool-use hook fires after every edit. A slow cloud must not become a
 /// slow editor — the outbox is there precisely so a miss is not a loss.
+///
+/// A row whose text may not be sent is neither sent nor queued.
 pub fn push(entry: &serde_json::Value, repo_root: &Path) {
+    if !crate::text_policy::may_send(entry) {
+        return;
+    }
     let Some((base, token)) = cloud() else {
         return;
     };
@@ -157,9 +162,32 @@ pub struct BackfillReport {
     pub stored: usize,
     /// Batches that could not be delivered and went to the outbox.
     pub queued: usize,
+    /// Rows left on this machine because their text carries no mark saying
+    /// it may be sent: the ones older versions wrote, mostly.
+    pub held: usize,
 }
 
-/// Push the whole local intent log for the repo at `repo_root`.
+/// The rows of a log a backfill sends, how many had text, and how many of
+/// those stay on this machine.
+fn partition(raw: &str) -> (Vec<serde_json::Value>, usize, usize) {
+    // Skip rows with no readable text — an entry whose whole point is the
+    // sentence is not worth a row when the sentence is missing.
+    let (send, keep): (Vec<serde_json::Value>, Vec<serde_json::Value>) = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| {
+            v.get("intent")
+                .and_then(|i| i.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        })
+        .partition(crate::text_policy::may_send);
+    let read = send.len() + keep.len();
+    (send, read, keep.len())
+}
+
+/// Push the local intent log for the repo at `repo_root`: the rows whose text
+/// may be sent. The rest are counted and left as they are.
 ///
 /// This is what makes the console's intent log real on day one rather than
 /// only holding what happens next: the log on disk is the history, and until
@@ -173,18 +201,7 @@ pub fn backfill(repo_root: &Path) -> Result<BackfillReport, String> {
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
 
-    // Skip rows with no readable text — an entry whose whole point is the
-    // sentence is not worth a row when the sentence is missing.
-    let entries: Vec<serde_json::Value> = raw
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|v| {
-            v.get("intent")
-                .and_then(|i| i.as_str())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-        })
-        .collect();
+    let (entries, read, held) = partition(&raw);
 
     let repo_full_name = crate::repo_slug::of_cwd();
     let branch = branch_of(repo_root);
@@ -194,7 +211,8 @@ pub fn backfill(repo_root: &Path) -> Result<BackfillReport, String> {
         .map_err(|e| e.to_string())?;
 
     let mut report = BackfillReport {
-        read: entries.len(),
+        read,
+        held,
         ..Default::default()
     };
 
@@ -236,9 +254,28 @@ mod tests {
         // The two numbers answer different questions — "did my log parse" and
         // "was any of it new" — and a backfill run twice must show the second
         // fall to zero while the first stays put.
-        let first = BackfillReport { read: 1298, stored: 1298, queued: 0 };
-        let again = BackfillReport { read: 1298, stored: 0, queued: 0 };
+        let first = BackfillReport { read: 1298, stored: 1298, queued: 0, held: 0 };
+        let again = BackfillReport { read: 1298, stored: 0, queued: 0, held: 0 };
         assert_eq!(first.read, again.read);
         assert_ne!(first.stored, again.stored);
+    }
+
+    #[test]
+    fn a_backfill_sends_marked_rows_and_holds_what_older_versions_wrote() {
+        let old = json!({"intent": "FAKE7731 exactly what I typed", "source": "hook_auto"});
+        let mut new = json!({"intent": "Retry with backoff", "source": "hook_auto"});
+        crate::text_policy::stamp(&mut new);
+        let mut merged = new.clone();
+        merged["intent"] = json!("Retry with backoff\nFAKE7731 exactly what I typed");
+        let log = format!("{old}\n{new}\n{merged}\nnot json\n{}\n", json!({"intent": " "}));
+
+        let (send, read, held) = partition(&log);
+        assert_eq!((read, held), (3, 2));
+        assert_eq!(send, vec![new.clone()]);
+        // The scope added on the way out leaves the mark valid, which the
+        // outbox relies on if the send fails.
+        let mut out = new;
+        out["writes_paths"] = json!(["src/net.rs"]);
+        assert!(crate::text_policy::may_send(&out));
     }
 }

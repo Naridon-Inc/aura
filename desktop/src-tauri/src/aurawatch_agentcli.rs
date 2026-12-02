@@ -6,9 +6,9 @@
 //! key to paste, no ollama to start. This module:
 //!
 //!   1. Reuses the shell's existing agent discovery (`cmd_agents::
-//!      agent_discover`) — the SAME registry + PATH probe the composer
+//!      installed_agents`) — the SAME registry + PATH probe the composer
 //!      uses — to learn which coding-agent CLIs are installed and
-//!      runnable, and where their binary lives.
+//!      runnable, and where their binary lives. It starts none of them.
 //!   2. Shells out to one of them in tight, one-shot, NO-TOOLS mode to
 //!      get a single short change-reason sentence.
 //!
@@ -19,11 +19,12 @@
 //! coding turns. For a change-reason completion we want the opposite:
 //! no tools, no file writes, just text out.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::aurawatch_inference::{InferContext, InferError, InferTask};
-use crate::cmd_agents::agent_discover;
+use crate::cmd_agents::installed_agents;
+use crate::helper_budget::{self, Budget, Stopped};
 
 /// One installed, runnable coding-agent CLI we can use to fill in a
 /// change reason. `kind` is the stable registry id ("claude" /
@@ -43,22 +44,16 @@ pub struct AgentCliInfo {
 const SUPPORTED_KINDS: &[&str] = &["claude", "gemini", "codex"];
 
 /// Discover installed coding-agent CLIs we can use as a fill-in source.
-/// Pure reuse of `agent_discover()` (registry + PATH probe), filtered
-/// to the kinds we can drive non-interactively and that are actually
-/// runnable right now. Never installs or starts anything.
+/// The registry + PATH probe, filtered to the kinds we can drive
+/// non-interactively and that are runnable right now. Never installs or
+/// starts anything, not even for a `--version`: the status poll calls this
+/// every 30 seconds.
 pub async fn detect_agent_clis() -> Vec<AgentCliInfo> {
-    agent_discover()
+    installed_agents()
         .await
         .into_iter()
-        .filter(|a| a.available)
-        .filter(|a| SUPPORTED_KINDS.contains(&a.id.as_str()))
-        .filter_map(|a| {
-            a.bin.map(|bin| AgentCliInfo {
-                kind: a.id,
-                label: a.label,
-                bin,
-            })
-        })
+        .filter(|(kind, _, _)| SUPPORTED_KINDS.contains(&kind.as_str()))
+        .map(|(kind, label, bin)| AgentCliInfo { kind, label, bin })
         .collect()
 }
 
@@ -80,6 +75,11 @@ pub fn default_small_model(kind: &str) -> Option<String> {
 /// sentence. Returns `InferError` on any failure so the caller falls
 /// through to the next candidate (or generic copy) exactly like the
 /// HTTP backends do.
+///
+/// One commit asks for a sentence per file and angle, all in the same
+/// moment. They take turns: one at a time for each task, [`RUN_LANES`] in
+/// all. Each looks for a refusal again once its turn comes, so a hook that
+/// says no is asked once, not once for everything queued behind it.
 pub async fn infer_agent_cli(
     bin: &str,
     model: Option<&str>,
@@ -89,9 +89,7 @@ pub async fn infer_agent_cli(
     // A hook in the user's own agent settings already said no to this kind
     // of prompt. Asking again would only spawn another CLI to be refused.
     if refused_recently(kind, ctx.task, Instant::now()) {
-        return Err(InferError::BadResponse(
-            "this prompt is turned off by a hook in the agent's settings".into(),
-        ));
+        return Err(turned_off());
     }
 
     let prompt = build_prompt(ctx);
@@ -99,24 +97,20 @@ pub async fn infer_agent_cli(
         build_args(kind, model, &prompt)
             .ok_or_else(|| InferError::BadResponse(format!("unsupported agent kind: {kind}")))?;
 
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(&args);
-    for (k, v) in &env {
-        cmd.env(k, v);
+    // The task's turn first, then a lane, so a queue of one task can't hold
+    // every lane while it waits.
+    let turn = turn_for(kind, ctx.task);
+    let _turn = turn.lock().await;
+    let _lane = LANES
+        .acquire()
+        .await
+        .map_err(|e| InferError::Http(e.to_string()))?;
+    // The run this one waited behind may have been refused.
+    if refused_recently(kind, ctx.task, Instant::now()) {
+        return Err(turned_off());
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
 
-    // 20s ceiling — a one-sentence completion on a small model is well
-    // under this even cold; the timeout just stops a hung CLI from
-    // wedging the coalesce window forever.
-    let run = cmd.output();
-    let output = match tokio::time::timeout(Duration::from_secs(20), run).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(InferError::Http(e.to_string())),
-        Err(_) => return Err(InferError::Http("agent CLI timed out".into())),
-    };
+    let output = run_once(bin.to_string(), args, env).await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -147,6 +141,69 @@ pub async fn infer_agent_cli(
         )));
     }
     Ok(cleaned)
+}
+
+fn turned_off() -> InferError {
+    InferError::BadResponse("this prompt is turned off by a hook in the agent's settings".into())
+}
+
+/// How many of these one-shots run at once, over every task. Each is a whole
+/// agent CLI and whatever MCP servers it loads.
+const RUN_LANES: usize = 2;
+
+static LANES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(RUN_LANES);
+
+type Turn = Arc<tokio::sync::Mutex<()>>;
+
+/// One turn per `(agent kind, task)`, the same key a refusal is kept under.
+static TURNS: Mutex<Vec<(String, InferTask, Turn)>> = Mutex::new(Vec::new());
+
+fn turn_for(kind: &str, task: InferTask) -> Turn {
+    let mut list = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, turn)) = list.iter().find(|(k, t, _)| k == kind && *t == task) {
+        return turn.clone();
+    }
+    let turn = Turn::default();
+    list.push((kind.to_string(), task, turn.clone()));
+    turn
+}
+
+/// 20 s — a one-sentence completion on a small model is well under this even
+/// cold. Past it the CLI is ended with everything it started, so a hung one
+/// can't keep its turn or outlive it.
+const RUN_LIMIT: Duration = Duration::from_secs(20);
+
+/// The CLI itself, not the model. Well above a normal one-shot.
+const RUN_MAX_MB: u64 = 1536;
+
+/// Start the CLI in the home folder, not in whatever folder Aura was launched
+/// from: that folder's project settings and MCP servers have nothing to do
+/// with the prompt. The user's own settings, and their hooks, still apply.
+async fn run_once(
+    bin: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+) -> Result<std::process::Output, InferError> {
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args)
+            .envs(env)
+            .current_dir(crate::spawn_dir::safe_spawn_dir(
+                &std::env::var("HOME").unwrap_or_default(),
+            ));
+        // A job of its own: these wait their turn, they don't replace each other.
+        let job = format!("agent-one-shot:{}", uuid::Uuid::new_v4());
+        let budget = Budget::light("Change summary", job, std::path::Path::new(""))
+            .timeout(RUN_LIMIT)
+            .max_mb(RUN_MAX_MB);
+        helper_budget::output(cmd, budget)
+    })
+    .await
+    .map_err(|e| InferError::Http(e.to_string()))?
+    .map_err(|stop| match stop {
+        Stopped::TookTooLong(_) => InferError::Http("agent CLI timed out".into()),
+        other => InferError::Http(other.to_string()),
+    })
 }
 
 /// How long a hook's refusal stands before the same prompt is tried again.
@@ -372,6 +429,61 @@ mod tests {
         ] {
             assert!(!looks_like_cli_error(s), "should have kept: {s}");
         }
+    }
+
+    /// A stand-in CLI that counts its runs, then prints what Claude Code
+    /// 2.1.330 prints, with exit status 0, when a hook blocks the prompt.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prompts_queued_together_stop_at_the_first_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aura-refusal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("claude");
+        let runs = dir.join("runs");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+echo \"$*\" | head -1 >> \"$(dirname \"$0\")/runs\"\n\
+sleep 1\n\
+echo 'UserPromptSubmit operation blocked by hook:'\n\
+echo '[stand-in hook]: blocked: probe'\n\
+echo\n\
+echo 'Original prompt: stand-in prompt'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = bin.to_string_lossy().into_owned();
+
+        let ask = |task: InferTask| {
+            let bin = bin.clone();
+            async move {
+                let ctx = InferContext {
+                    files: vec!["src/example.rs".into()],
+                    diff_excerpt: "+one line".into(),
+                    assistant_tail: String::new(),
+                    task,
+                };
+                infer_agent_cli(&bin, None, "claude", &ctx).await
+            }
+        };
+
+        let mut burst = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            burst.spawn(ask(InferTask::What));
+        }
+        while let Some(answer) = burst.join_next().await {
+            assert!(answer.unwrap().is_err(), "a refusal was read as an answer");
+        }
+        let first = std::fs::read_to_string(&runs).unwrap();
+        assert_eq!(first.lines().count(), 1, "a refused prompt was asked again");
+        // Respecting the hook means never asking for hooks to be switched off.
+        assert!(first.starts_with("-p "), "unexpected arguments: {first}");
+
+        // Another task wasn't refused, so it still gets asked.
+        assert!(ask(InferTask::Why).await.is_err());
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

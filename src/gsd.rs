@@ -3,11 +3,14 @@ use std::path::Path;
 use colored::Colorize;
 use serde_json::json;
 use crate::config::ConfigManager;
-use crate::checkpoint::{CheckpointData, CheckpointStore};
+use crate::checkpoint::CheckpointStore;
 use git2::Repository;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use indicatif::{ProgressBar, ProgressStyle};
+
+#[path = "gsd_graph.rs"]
+mod graph;
 
 /// The Native GSD Orchestration Engine
 /// Solves "Context Rot" by breaking massive architectural tasks into atomic, XML-bounded execution waves.
@@ -296,9 +299,10 @@ impl GsdEngine {
         
         let mut ast_context = String::from("No Merkle-Graph context available. Proceed with standard heuristics.");
         if let Ok(repo) = Repository::open(".") {
-            if let Ok(Some(latest)) = CheckpointStore::latest_checkpoint(&repo) {
+            let first = CheckpointStore::latest_save_point(&repo).and_then(|p| graph::first_nodes(&p, 50).ok());
+            if let Some(first) = first {
                 ast_context = String::from("Current AST Graph Architecture:\n");
-                for node in latest.ast_nodes.iter().take(50) {
+                for node in &first {
                     if let Some(ident) = &node.identifier {
                         ast_context.push_str(&format!("- Logic Node: {} (Type: {})\n", ident, node.kind));
                         if !node.dependencies.is_empty() {
@@ -739,7 +743,7 @@ impl GsdEngine {
                 });
             }
         };
-        let snapshot = match CheckpointStore::get_checkpoint_for_commit(&repo, commit_sha) {
+        let snapshot = match CheckpointStore::save_point_for_commit(&repo, commit_sha) {
             Some(s) => s,
             None => {
                 return json!({
@@ -759,7 +763,9 @@ impl GsdEngine {
         let requirements = match Self::curated_requirements(goal) {
             Some(reqs) => reqs,
             None => {
-                let catalog = Self::symbol_catalog_from(&snapshot, goal, None);
+                let catalog = graph::symbols(&snapshot)
+                    .ok()
+                    .and_then(|symbols| Self::symbol_catalog_from(&symbols, goal, None));
                 match Self::decompose_goal_grounded(goal, None, catalog) {
                     Some(reqs) if !reqs.is_empty() => {
                         Self::remember_requirements(goal, &reqs);
@@ -775,7 +781,26 @@ impl GsdEngine {
                 }
             }
         };
-        Self::check_requirements_against(goal, &requirements, &snapshot)
+        Self::check_requirements_in(goal, &requirements, &snapshot)
+    }
+
+    /// [`Self::check_requirements_against`] over a save point, reading only
+    /// the nodes the requirements name.
+    fn check_requirements_in(
+        goal: &str,
+        requirements: &[crate::goals::Requirement],
+        snapshot: &crate::savepoint::SavePoint<'_>,
+    ) -> serde_json::Value {
+        let names: std::collections::HashSet<&str> =
+            requirements.iter().map(|r| r.node_name.as_str()).collect();
+        match graph::nodes_named(snapshot, &names) {
+            Ok(nodes) => Self::check_requirements_against(goal, requirements, &nodes),
+            Err(e) => json!({
+                "goal": goal, "checks": [], "passed": 0, "total": 0,
+                "verdict": "unknown",
+                "error": format!("The snapshot of the code could not be read: {e}"),
+            }),
+        }
     }
 
     /// Reuse a human-curated decomposition when this goal's text matches one
@@ -987,16 +1012,17 @@ impl GsdEngine {
     /// `MAX` cap so a large repo can't blow the prompt budget.
     fn repo_symbol_catalog(goal: &str, context: Option<&str>) -> Option<String> {
         let repo = Repository::open(".").ok()?;
-        let latest = CheckpointStore::latest_checkpoint(&repo).ok()??;
-        Self::symbol_catalog_from(&latest, goal, context)
+        let latest = CheckpointStore::latest_save_point(&repo)?;
+        Self::symbol_catalog_from(&graph::symbols(&latest).ok()?, goal, context)
     }
 
     /// The scoring core of [`Self::repo_symbol_catalog`], operating on a **given**
-    /// checkpoint rather than always the latest. A commit-anchored prove passes
-    /// the commit's own checkpoint here so decomposition is grounded on the code
-    /// that existed at that commit — the same snapshot it then proves against.
+    /// checkpoint's symbols rather than always the latest's. A commit-anchored
+    /// prove passes the commit's own here so decomposition is grounded on the
+    /// code that existed at that commit — the same snapshot it then proves
+    /// against.
     fn symbol_catalog_from(
-        checkpoint: &CheckpointData,
+        symbols: &[(String, String)],
         goal: &str,
         context: Option<&str>,
     ) -> Option<String> {
@@ -1015,20 +1041,13 @@ impl GsdEngine {
             .map(|w| w.to_string())
             .collect();
 
-        // One entry per distinct identifier, scored by how many of its own
-        // sub-words (split on snake_case / camelCase) appear in the goal vocab.
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        // One entry per distinct identifier (`symbols` is already distinct),
+        // scored by how many of its own sub-words (split on snake_case /
+        // camelCase) appear in the goal vocab.
         let mut scored: Vec<(usize, &str, &str)> = Vec::new();
-        for node in &checkpoint.ast_nodes {
-            let ident = match node.identifier.as_deref() {
-                Some(i) if !i.is_empty() => i,
-                _ => continue,
-            };
-            if !seen.insert(ident) {
-                continue;
-            }
+        for (ident, kind) in symbols {
             let score = Self::symbol_relevance(ident, &goal_words);
-            scored.push((score, ident, node.kind.as_str()));
+            scored.push((score, ident.as_str(), kind.as_str()));
         }
         if scored.is_empty() {
             return None;
@@ -1132,14 +1151,11 @@ impl GsdEngine {
         // `borrowed` below puts whose snapshot was read into the verdict, so a
         // neighbour's evidence never passes for this commit's own.
         let (found, borrowed) = match commit {
-            Some(rev) => match CheckpointStore::checkpoint_for_commit(&repo, rev) {
-                Some(cp) => (Some(cp), false),
-                None => (CheckpointStore::get_checkpoint_for_commit(&repo, rev), true),
+            Some(rev) => match CheckpointStore::save_point_at(&repo, rev) {
+                Some(point) => (Some(point), false),
+                None => (CheckpointStore::save_point_for_commit(&repo, rev), true),
             },
-            None => (
-                CheckpointStore::latest_checkpoint(&repo).unwrap_or_default(),
-                false,
-            ),
+            None => (CheckpointStore::latest_save_point(&repo), false),
         };
         let latest = match found {
             Some(l) => l,
@@ -1158,7 +1174,7 @@ impl GsdEngine {
             }
         };
 
-        let mut out = Self::check_requirements_against(goal, requirements, &latest);
+        let mut out = Self::check_requirements_in(goal, requirements, &latest);
         if borrowed {
             if let (Some(obj), Some(rev)) = (out.as_object_mut(), commit) {
                 let short = &rev[..rev.len().min(9)];
@@ -1183,7 +1199,7 @@ impl GsdEngine {
     fn check_requirements_against(
         goal: &str,
         requirements: &[crate::goals::Requirement],
-        latest: &CheckpointData,
+        nodes: &[crate::models::AstNode],
     ) -> serde_json::Value {
         let total = requirements.len();
         let mut passed = 0usize;
@@ -1194,7 +1210,7 @@ impl GsdEngine {
             let node_type = req.node_type.clone();
             let must_call = req.must_call.clone();
 
-            let target_node = latest.ast_nodes.iter().find(|n| n.identifier.as_deref() == Some(node_name.as_str()));
+            let target_node = nodes.iter().find(|n| n.identifier.as_deref() == Some(node_name.as_str()));
 
             let (exists, is_stub, wired, check_passed, reason): (bool, bool, Option<bool>, bool, String) =
                 match target_node {
@@ -1344,6 +1360,7 @@ impl GsdEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint::CheckpointData;
     use std::collections::HashSet;
 
     fn words(list: &[&str]) -> HashSet<String> {
@@ -1492,7 +1509,7 @@ mod tests {
                 req("SessionStore", None),
                 req("sign_in_handler", Some("authenticate")),
             ],
-            &code,
+            &code.ast_nodes,
         );
         let second = GsdEngine::check_requirements_against(
             goal,
@@ -1502,7 +1519,7 @@ mod tests {
                 req("authenticate", Some("google_oauth")),
                 req("SessionStore", None),
             ],
-            &code,
+            &code.ast_nodes,
         );
 
         assert_ne!(first, second);
@@ -1528,7 +1545,7 @@ mod tests {
                 req("SessionStore", None),
                 req("sign_in_handler", Some("authenticate")),
             ]),
-            &code,
+            &code.ast_nodes,
         );
         let second = GsdEngine::check_requirements_against(
             goal,
@@ -1538,7 +1555,7 @@ mod tests {
                 req("authenticate", Some("google_oauth")),
                 req("SessionStore", None),
             ]),
-            &code,
+            &code.ast_nodes,
         );
 
         assert_eq!(first, second);

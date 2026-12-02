@@ -131,6 +131,23 @@ fi
 # the History sidebar then have a complete trail of what each agent
 # touched without the agent having to call aura_log_intent itself. Best
 # effort: failure here must not block the parent tool.
+# What kind of change a shell command makes, and nothing else from it.
+#
+# The text of an intent row is committed with the repo and can sync to the
+# team, and a command's arguments are where tokens, passwords and commit
+# messages live. So every word printed here is one of the literals below:
+# nothing the agent typed can reach the output. Empty means not worth a row.
+# C locale because the command is cut by bytes, and BSD sed refuses half a
+# character.
+change_kind() {
+    printf '%s\n' "$1" | LC_ALL=C sed -n -E \
+        -e 's/^(rm|mv) .*/\1/p' \
+        -e 's/^(cp) .* .*/\1/p' \
+        -e 's/^(sed -i|npm install|yarn add|bun add).*/\1/p' \
+        -e 's/^(git (commit|reset|push|rebase|merge)).*/\1/p' \
+        | head -n 1
+}
+
 case "$TOOL_NAME" in
     Edit|MultiEdit|Write|NotebookEdit)
         FILE_PATH=$(echo "$TOOL_INPUT" | jq -r '.file_path // .notebook_path // empty' 2>/dev/null)
@@ -145,8 +162,23 @@ case "$TOOL_NAME" in
         # (sed/awk-in-place, mv, rm). Read-only commands (ls, cat, grep)
         # would flood the intent log with no signal.
         BASH_CMD=$(echo "$TOOL_INPUT" | jq -r '.command // empty' 2>/dev/null | head -c 400)
-        if echo "$BASH_CMD" | grep -qE "^(rm |mv |sed -i|cp .* .*|git (commit|reset|push|rebase|merge)|npm install|yarn add|bun add)"; then
-            log_intent "$AGENT $TOOL_NAME: $BASH_CMD"
+        KIND=$(change_kind "$BASH_CMD")
+        if [ -n "$KIND" ]; then
+            log_intent "$AGENT $TOOL_NAME: $KIND"
         fi
         ;;
 esac
+
+# Check as you go. `aura checks hook` compares an edited file before and after
+# and names the callers the edit left behind; with a repository's tests turned
+# on (`aura checks enable tests`) it also hands over what the background test
+# run found, on the agent's next tool call. Its answer is a
+# `hookSpecificOutput` object on stdout, the only thing this script prints,
+# which is why it runs last and in the foreground. It prints nothing when
+# nothing broke. Claude only: cursor-agent doesn't read the answer. An `aura`
+# too old to know the command fails quietly, and the exit below keeps that from
+# reaching the agent as a hook error.
+if [ "$AGENT" = "Claude" ] && command -v aura >/dev/null 2>&1; then
+    printf '%s' "$INPUT" | aura checks hook 2>/dev/null
+fi
+exit 0

@@ -1,0 +1,81 @@
+/* The header's "what Aura is using" chip: a pill like Strict's with a toned
+   dot, and behind it the cloud details popover. Added here: the dot's tones, the
+   job and process rows, and the line under the jobs. */
+
+.ui-usage-chip {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ui-usage-chip:hover,
+.ui-usage-chip[data-state="open"] {
+  color: var(--ui-fg);
+}
+.ui-usage-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ui-muted-fg);
+  opacity: 0.6;
+}
+.ui-usage-dot[data-tone="busy"] {
+  background: var(--ui-green);
+  opacity: 1;
+}
+.ui-usage-dot[data-tone="heavy"] {
+  background: var(--ui-yellow);
+  opacity: 1;
+}
+
+.ui-usage-heading {
+  font-size: 12px;
+  font-weight: 500;
+  margin-bottom: 8px;
+}
+.ui-usage-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 12px;
+}
+.ui-usage-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+}
+.ui-usage-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-usage-place {
+  color: var(--ui-muted-fg);
+}
+.ui-usage-figure {
+  color: var(--ui-muted-fg);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ui-usage-list li .ui-control-xs svg {
+  width: 12px;
+  height: 12px;
+}
+.ui-cloud-details p.ui-usage-note {
+  font-size: 11px;
+  margin-bottom: 0;
+}
+
+/* Under "Keeping your Mac responsive": the all-agents choice, on its own line
+   after the per-agent rows, lined up with their buttons. */
+.ui-usage-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+.ui-usage-actions .ui-control-xs svg {
+  width: 12px;
+  height: 12px;
+}

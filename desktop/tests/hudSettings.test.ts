@@ -8,7 +8,6 @@
 //     Enable the floating HUD                                  [ off ]
 //       "When off, ⌘⇧A and the menu-bar icon do nothing and the
 //        HUD stays hidden."
-//     Desk pet                                                 [ ON  ]
 //     SHAPE
 //     Presentation                        [ Capsule | Sidebar | Minimal ]
 //     Opacity                                          [ − 100% + ]
@@ -48,11 +47,11 @@ describe("HUD settings — nothing pretends to work while the HUD is off", () =>
 
   test("every control below Availability is gated on it", async () => {
     const tab = await hudTab();
-    // Desk pet, Presentation, Opacity, and both sidebar sizes. The Show HUD
+    // Presentation, Opacity, and both sidebar sizes. The Show HUD
     // button was already gated on `!hud.enabled` — that's the one that gave
     // the game away.
     const gated = tab.split("disabled={off}").length - 1;
-    expect(gated).toBe(5);
+    expect(gated).toBe(4);
     expect(tab).toContain("disabled={!hud.enabled}");
   });
 

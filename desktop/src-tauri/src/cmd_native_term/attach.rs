@@ -31,7 +31,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
 use super::sink::TerminalSink;
-use super::{Ctrl, NativeTermManager, Prepared, TermControl};
+use super::{CtrlTx, Inbox, NativeTermManager, Prepared, TermControl};
 use crate::cmd_agent_pty::AgentPtyRegistry;
 use aura_term_core::{GridTerminal, Palette, PtyEvent};
 
@@ -116,9 +116,9 @@ fn spawn_input_forwarder(
 fn spawn_tap_bridge(
     session_id: &str,
     seed: Vec<u8>,
-) -> (std::sync::mpsc::Receiver<PtyEvent>, Arc<AtomicBool>) {
+    evt_tx: std::sync::mpsc::Sender<Inbox>,
+) -> Arc<AtomicBool> {
     let tap = crate::agent_pty_tap::subscribe(session_id);
-    let (evt_tx, events) = std::sync::mpsc::channel::<PtyEvent>();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
 
@@ -127,7 +127,7 @@ fn spawn_tap_bridge(
     // should show the screen the user was looking at, not a correct and empty
     // terminal.
     if !seed.is_empty() {
-        let _ = evt_tx.send(PtyEvent::Output(seed.into()));
+        let _ = evt_tx.send(Inbox::Pty(PtyEvent::Output(seed.into())));
     }
 
     std::thread::Builder::new()
@@ -135,7 +135,7 @@ fn spawn_tap_bridge(
         .spawn(move || loop {
             match tap.recv_timeout(BRIDGE_POLL) {
                 Ok(chunk) => {
-                    if evt_tx.send(PtyEvent::Output(chunk.into())).is_err() {
+                    if evt_tx.send(Inbox::Pty(PtyEvent::Output(chunk.into()))).is_err() {
                         return;
                     }
                 }
@@ -145,14 +145,14 @@ fn spawn_tap_bridge(
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    let _ = evt_tx.send(PtyEvent::Closed);
+                    let _ = evt_tx.send(Inbox::Pty(PtyEvent::Closed));
                     return;
                 }
             }
         })
         .ok();
 
-    (events, stop)
+    stop
 }
 
 /// Attach a native GPU pane to an agent session's existing PTY.
@@ -211,7 +211,8 @@ pub async fn native_term_attach(
         let registry = app.state::<AgentPtyRegistry>();
         crate::cmd_agent_pty::session_raw_tail(&registry, &session_id)
     };
-    let (events, tap_stop) = spawn_tap_bridge(&session_id, seed);
+    let (inbox_tx, inbox) = std::sync::mpsc::channel::<Inbox>();
+    let tap_stop = spawn_tap_bridge(&session_id, seed, inbox_tx.clone());
 
     // Match the agent's PTY to the pane we just sized. The session may have
     // been shaped by a webview pane of a different size, or by none at all.
@@ -227,7 +228,7 @@ pub async fn native_term_attach(
     let mut grid = GridTerminal::with_palette(cols, rows, manager.appearance.get().palette);
     grid.set_focused(true);
 
-    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<Ctrl>();
+    let ctrl_tx = CtrlTx::new(inbox_tx);
     let thread_app = app.clone();
     let thread_id = term_id.clone();
     std::thread::Builder::new()
@@ -243,8 +244,7 @@ pub async fn native_term_attach(
                 font_px,
                 grid,
                 Box::new(sink),
-                events,
-                ctrl_rx,
+                inbox,
                 config,
             );
         })
@@ -261,6 +261,7 @@ pub async fn native_term_attach(
             ctrl: ctrl_tx,
             view,
             tap_stop: Some(tap_stop),
+            shell: None,
         },
     );
     // A concurrent attach for the same pane got here first. Its surface is
@@ -343,10 +344,12 @@ mod tests {
 
     #[test]
     fn the_bridge_seeds_the_grid_with_prior_output_before_anything_live() {
-        let (events, stop) = spawn_tap_bridge("attach-test-seed", b"welcome back\r\n".to_vec());
+        let (tx, events) = std::sync::mpsc::channel::<Inbox>();
+        let stop = spawn_tap_bridge("attach-test-seed", b"welcome back\r\n".to_vec(), tx);
         match events.recv_timeout(Duration::from_secs(1)) {
-            Ok(PtyEvent::Output(b)) => assert_eq!(&b[..], b"welcome back\r\n"),
-            other => panic!("expected the seed first, got {other:?}"),
+            Ok(Inbox::Pty(PtyEvent::Output(b))) => assert_eq!(&b[..], b"welcome back\r\n"),
+            Ok(_) => panic!("expected the seed first, got another message"),
+            Err(e) => panic!("expected the seed first, got {e:?}"),
         }
         stop.store(true, Ordering::Relaxed);
     }
@@ -354,11 +357,13 @@ mod tests {
     #[test]
     fn live_chunks_reach_the_loop_after_the_seed() {
         let sid = "attach-test-live";
-        let (events, stop) = spawn_tap_bridge(sid, Vec::new());
+        let (tx, events) = std::sync::mpsc::channel::<Inbox>();
+        let stop = spawn_tap_bridge(sid, Vec::new(), tx);
         crate::agent_pty_tap::publish(sid, b"tokens");
         match events.recv_timeout(Duration::from_secs(1)) {
-            Ok(PtyEvent::Output(b)) => assert_eq!(&b[..], b"tokens"),
-            other => panic!("expected the published chunk, got {other:?}"),
+            Ok(Inbox::Pty(PtyEvent::Output(b))) => assert_eq!(&b[..], b"tokens"),
+            Ok(_) => panic!("expected the published chunk, got another message"),
+            Err(e) => panic!("expected the published chunk, got {e:?}"),
         }
         stop.store(true, Ordering::Relaxed);
     }
@@ -366,7 +371,8 @@ mod tests {
     #[test]
     fn raising_the_stop_flag_ends_the_bridge() {
         let sid = "attach-test-stop";
-        let (events, stop) = spawn_tap_bridge(sid, Vec::new());
+        let (tx, events) = std::sync::mpsc::channel::<Inbox>();
+        let stop = spawn_tap_bridge(sid, Vec::new(), tx);
         stop.store(true, Ordering::Relaxed);
         // Once the thread is gone its sender is dropped, so the receiver
         // disconnects. Poll rather than sleep: the thread wakes on its own

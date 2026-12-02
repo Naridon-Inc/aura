@@ -62,7 +62,7 @@ fn every_dialect_produces_the_intent_row_it_should() {
             "session_id": "codex-sess-1",
             "cwd": work,
         }),
-        &["Codex shell: git commit -m wip --tool shell --session codex-sess-1"],
+        &["Codex shell: git commit --tool shell --session codex-sess-1"],
     );
 
     // kimi: camelCase, all of it.
@@ -365,7 +365,7 @@ fn cursor_gets_its_own_name_and_its_own_session_on_the_row() {
             "generation_id": "cur-gen-10",
             "cwd": fixture.workdir.to_string_lossy(),
         }),
-        &["AURA_AGENT=Cursor log-intent Cursor Shell: git commit -m done --tool Shell --session cur-conv-1"],
+        &["AURA_AGENT=Cursor log-intent Cursor Shell: git commit --tool Shell --session cur-conv-1"],
     );
 
     // The same script, run by Claude itself: same shape, different name, and

@@ -7,8 +7,10 @@
 // drift between Rust and TypeScript. The frontend's `ChangeNoteReport` type in
 // `lib/api.ts` mirrors the same shape.
 //
-// Deterministic and cheap: no AI tokens, no network. A generous timeout guards
-// against a pathological graph walk hanging the IPC channel.
+// No AI tokens, no network — but not always cheap. On a big repo one change
+// note can be a whole-repo graph walk, so it runs inside a helper budget
+// (`crate::helper_budget`): a time and memory limit, one heavy helper at a
+// time, and a job name the screen that asked can cancel when it closes.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -30,11 +32,11 @@ pub async fn aura_change_note(
         }
         let sha = sha.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "HEAD".to_string());
 
-        let out = Command::new(crate::agent_event_listener::resolve_aura_bin())
-            .args(["change-note", &sha, "--json"])
-            .current_dir(&cwd)
-            .output()
-            .map_err(|e| format!("failed to spawn aura change-note: {}", e))?;
+        let mut cmd = Command::new(crate::agent_event_listener::resolve_aura_bin());
+        cmd.args(["change-note", &sha, "--json"]).current_dir(&cwd);
+        let budget =
+            crate::helper_budget::Budget::heavy("Change note", change_note_job(&repo_root, &sha), &cwd);
+        let out = crate::helper_budget::output(cmd, budget).map_err(|e| e.to_string())?;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -50,6 +52,20 @@ pub async fn aura_change_note(
             .map_err(|e| format!("failed to parse change-note JSON: {}", e))
     })
     .await
+}
+
+/// The job name a change note runs under. The cancel command builds the same
+/// name, so a screen can stop exactly what it asked for.
+pub(crate) fn change_note_job(repo_root: &str, sha: &str) -> String {
+    format!("change-note:{repo_root}@{sha}")
+}
+
+/// Stop the change note a screen asked for, when nobody is waiting for it
+/// any more. Returns whether one was running or waiting.
+#[tauri::command]
+pub fn aura_change_note_cancel(repo_root: String, sha: Option<String>) -> bool {
+    let sha = sha.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "HEAD".to_string());
+    crate::helper_budget::cancel(&change_note_job(&repo_root, &sha))
 }
 
 /// Work out which `base...head` spelling this machine can actually resolve for

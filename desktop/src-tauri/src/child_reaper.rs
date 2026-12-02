@@ -186,10 +186,16 @@ fn is_zombie(pid: u32) -> bool {
 /// (an older spawn path, or setsid failed), the negative-pid kill fails with
 /// ESRCH and we fall back to signalling the single process, which is exactly
 /// the previous behaviour rather than a regression.
+///
+/// A leader that has already exited can still have left work running in its
+/// group, such as a command it started in the background that holds the
+/// agent's output open, so the turn never finishes. While that leader is our
+/// own unreaped child its pid cannot be handed out again, and the group is
+/// stopped all the same: see [`end_leftovers`].
 #[cfg(unix)]
 pub fn terminate_tree(pid: u32) -> Outcome {
     if !alive(pid) {
-        return Outcome::Gone;
+        return end_leftovers(pid);
     }
 
     signal_tree(pid, libc::SIGTERM);
@@ -221,6 +227,146 @@ pub fn terminate_tree(pid: u32) -> Outcome {
         Outcome::Killed
     } else {
         Outcome::Gone
+    }
+}
+
+/// End what is left of a group whose leader has already exited.
+///
+/// Unlike [`terminate_tree`] this signals the group only. The leader is
+/// reaped by now, so its bare pid may belong to someone else.
+///
+/// Unix only: `taskkill` can't find a tree whose root has exited.
+#[cfg(unix)]
+pub fn end_group(pid: u32) {
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 1 {
+            // SAFETY: kill(2) only sends a signal; the negative pid names a
+            // group one of our own spawns led.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Stop what an exited, unreaped leader left running in its group.
+///
+/// The same steps as for a live leader, SIGTERM and then SIGKILL, but what is
+/// watched is the rest of the group, since the leader can't take a signal
+/// any more. A group with nothing left running, or a leader that is not an
+/// exited child of ours, reports [`Outcome::Gone`] without waiting.
+#[cfg(unix)]
+fn end_leftovers(pid: u32) -> Outcome {
+    if ask_leftovers_to_stop(pid) {
+        finish_leftovers(pid)
+    } else {
+        Outcome::Gone
+    }
+}
+
+/// The first step of [`end_leftovers`], which must not wait: SIGTERM to what
+/// an exited leader left running in its group. Says whether anything was.
+///
+/// Only while the leader is our own unreaped child: then its pid, and so its
+/// group's id, can't belong to anyone else.
+#[cfg(unix)]
+fn ask_leftovers_to_stop(pid: u32) -> bool {
+    let Some(pgid) = i32::try_from(pid).ok().filter(|pgid| *pgid > 1) else {
+        return false;
+    };
+    if alive(pid) || !is_zombie(pid) || !group_running(pgid) {
+        return false;
+    }
+    // SAFETY: kill(2) only sends a signal; the negative pid names the group
+    // our own unreaped child leads.
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+    true
+}
+
+/// The rest of [`end_leftovers`]: the grace period, then SIGKILL.
+///
+/// This may run after the leader has been collected. A group's id is not
+/// handed out again while anything is still in the group, so a signal sent
+/// while it still runs reaches only what is left of it.
+#[cfg(unix)]
+fn finish_leftovers(pid: u32) -> Outcome {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return Outcome::Gone;
+    };
+    if wait_for_group(pgid, GRACE) {
+        return Outcome::Terminated;
+    }
+    end_group(pid);
+    if wait_for_group(pgid, Duration::from_millis(500)) {
+        Outcome::Killed
+    } else {
+        Outcome::Survived
+    }
+}
+
+/// Is anything in this process group still running?
+///
+/// Members that have exited and only wait to be reaped don't count: the
+/// group's own exited leader is one. Linux still signals those, so this
+/// reads `/proc`.
+#[cfg(target_os = "linux")]
+fn group_running(pgid: i32) -> bool {
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return signal_reaches(pgid);
+    };
+    procs.flatten().any(|entry| {
+        let numeric = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        numeric
+            && std::fs::read_to_string(entry.path().join("stat"))
+                .is_ok_and(|stat| runs_in_group(&stat, pgid))
+    })
+}
+
+/// macOS refuses a signal to a group whose every member has exited (EPERM),
+/// so an empty signal that lands means something there still runs.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn group_running(pgid: i32) -> bool {
+    signal_reaches(pgid)
+}
+
+#[cfg(unix)]
+fn signal_reaches(pgid: i32) -> bool {
+    // SAFETY: signal 0 sends nothing; it only checks the group can be signalled.
+    unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+/// Reads one `/proc/<pid>/stat` line: is this a running process in `pgid`?
+///
+/// The second field is the command name in parentheses, and the name can
+/// hold spaces and parentheses itself, so fields are counted from the last
+/// `)`: state, parent, group.
+#[cfg(any(target_os = "linux", test))]
+fn runs_in_group(stat: &str, pgid: i32) -> bool {
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let mut fields = rest.split_whitespace();
+    let state = fields.next();
+    let group = fields.nth(1).and_then(|g| g.parse::<i32>().ok());
+    group == Some(pgid) && !matches!(state, None | Some("Z") | Some("X") | Some("x"))
+}
+
+#[cfg(unix)]
+fn wait_for_group(pgid: i32, budget: Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if !group_running(pgid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL);
     }
 }
 
@@ -343,6 +489,7 @@ impl Drop for TreeGuard {
     fn drop(&mut self) {
         let Some(pid) = self.pid.take() else { return };
         forget(Some(pid));
+        let rest = begin_stop(pid);
         // The usual drop is a cancelled turn's task being aborted on a runtime
         // worker, and `terminate_tree` waits out the grace period — holding a
         // worker for a second and a half stalls unrelated chat. Hand it to the
@@ -350,14 +497,35 @@ impl Drop for TreeGuard {
         // runtime and the wait is what we want anyway.
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn_blocking(move || {
-                    terminate_tree(pid);
-                });
+                handle.spawn_blocking(rest);
             }
-            Err(_) => {
-                terminate_tree(pid);
-            }
+            Err(_) => rest(),
         }
+    }
+}
+
+/// What a dropped guard does at once, returning the part that may wait.
+///
+/// A leader that has already exited is collected the moment its tokio `Child`
+/// drops, which every holder of a guard does right after the guard, and from
+/// then on its pid is free. So what it left running in its group is sent
+/// SIGTERM here, before that, and only the wait and the SIGKILL come later.
+#[cfg(unix)]
+fn begin_stop(pid: u32) -> impl FnOnce() + Send + 'static {
+    let leftovers = ask_leftovers_to_stop(pid);
+    move || {
+        if leftovers {
+            finish_leftovers(pid);
+        } else {
+            terminate_tree(pid);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn begin_stop(pid: u32) -> impl FnOnce() + Send + 'static {
+    move || {
+        terminate_tree(pid);
     }
 }
 
@@ -812,5 +980,141 @@ mod tests {
             !still_there,
             "the grandchild outlived the stop — this is pid 94776 all over again"
         );
+    }
+
+    /// Spawn `/bin/sh -c script` as a group leader and wait until it has
+    /// exited without being reaped.
+    #[cfg(unix)]
+    fn exited_leader(script: &str, stdout: std::process::Stdio) -> std::process::Child {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd.stdout(stdout);
+        cmd.stderr(std::process::Stdio::null());
+        own_process_group_std(&mut cmd);
+        let child = cmd.spawn().expect("spawn sh");
+        let pid = child.id();
+        for _ in 0..300 {
+            if is_zombie(pid) {
+                return child;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("precondition: the leader never exited");
+    }
+
+    /// Wait for a process that isn't our child to disappear.
+    #[cfg(unix)]
+    fn gone_soon(pid: u32) -> bool {
+        for _ in 0..100 {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_ends_what_an_exited_agent_left_holding_its_output() {
+        // Seen in the app on 2026-11-23: the agent had exited, a command it
+        // started in the background still held its output open, and Stop
+        // found no live leader, so it signalled nothing. The turn showed
+        // Cancelled and the command ran on.
+        let left = marker("left");
+        let script = format!("sleep 120 & echo $! > {}; exit 0", left.display());
+        let mut child = exited_leader(&script, std::process::Stdio::piped());
+        let pid = child.id();
+        let leftover: u32 = await_marker(&left)
+            .and_then(|s| s.parse().ok())
+            .expect("the background command never reported its pid");
+        assert!(alive(leftover), "precondition: what it left is running");
+
+        // Stands in for the stream reader, which only finishes once
+        // everything holding the output has gone.
+        let mut out = child.stdout.take().expect("stdout pipe");
+        let (done, closed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut out, &mut sink);
+            let _ = done.send(());
+        });
+
+        let outcome = terminate_tree(pid);
+        let output_closed = closed.recv_timeout(Duration::from_secs(5)).is_ok();
+        // Clean up if Stop missed it, while the unreaped leader still holds
+        // the group id.
+        // SAFETY: kill(2) only sends a signal, to our own child's group.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&left);
+
+        assert_eq!(outcome, Outcome::Terminated, "the leftover takes SIGTERM");
+        assert!(output_closed, "the agent's output was still held open after Stop");
+        assert!(gone_soon(leftover), "the background command outlived Stop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_an_exited_agent_left_is_killed_if_it_ignores_sigterm() {
+        let ready = marker("stubborn");
+        let script = format!(
+            "sh -c \"trap '' TERM; echo up > {}; while :; do sleep 0.2; done\" & exit 0",
+            ready.display()
+        );
+        let mut child = exited_leader(&script, std::process::Stdio::null());
+        let pid = child.id();
+        assert!(
+            await_marker(&ready).is_some(),
+            "the leftover never got as far as installing its trap"
+        );
+
+        let outcome = terminate_tree(pid);
+        let running_after = group_running(pid as i32);
+        // SAFETY: as above.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&ready);
+
+        assert_eq!(outcome, Outcome::Killed, "SIGTERM was ignored, so SIGKILL must follow");
+        assert!(!running_after, "the group was still running after Stop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_exited_alone_leaves_stop_nothing_to_do() {
+        // Its group holds only the exited leader, so Stop must report that
+        // nothing was running, without waiting out a grace period first.
+        let mut child = exited_leader("exit 0", std::process::Stdio::null());
+        let pid = child.id();
+
+        let started = std::time::Instant::now();
+        let outcome = terminate_tree(pid);
+        let took = started.elapsed();
+        let _ = child.wait();
+
+        assert_eq!(outcome, Outcome::Gone);
+        assert!(
+            took < Duration::from_millis(500),
+            "waited {took:?} on a group with nothing left in it"
+        );
+    }
+
+    #[test]
+    fn a_proc_stat_line_is_read_past_an_awkward_command_name() {
+        let line =
+            |name: &str, state: &str, pgrp: i32| format!("4242 ({name}) {state} 1 {pgrp} {pgrp} 0 -1");
+        assert!(runs_in_group(&line("sleep", "S", 900), 900));
+        assert!(
+            runs_in_group(&line("a) b (c", "R", 900), 900),
+            "a name holding spaces and parentheses"
+        );
+        assert!(!runs_in_group(&line("sleep", "Z", 900), 900), "an exited member is not running");
+        assert!(!runs_in_group(&line("sleep", "S", 901), 900), "another group");
+        assert!(!runs_in_group("no fields here", 900));
     }
 }

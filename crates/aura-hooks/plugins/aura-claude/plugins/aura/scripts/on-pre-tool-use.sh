@@ -4,15 +4,16 @@
 # the loopback reply so Aura can gate the call (allow/deny/ask) and/or inject
 # guidance as additionalContext.
 #
-# Emits to stdout the PreToolUse hook-output envelope Claude Code expects:
+# When Aura decided something, emits the PreToolUse envelope Claude Code expects:
 #   {"hookSpecificOutput":{"hookEventName":"PreToolUse",
 #     "permissionDecision":"allow|deny|ask",
-#     "permissionDecisionReason":"<text>"},
-#    "additionalContext":"<text>"?}
+#     "permissionDecisionReason":"<text>",
+#     "additionalContext":"<text>"?}}
 #
-# Best-effort: any error path defaults to permissionDecision "allow" with an
-# empty reason and no additionalContext. A hook must never block the agent
-# when the loopback is slow, unreachable, or returns junk.
+# When it didn't (no reply, junk, no objection) it prints nothing, and Claude
+# Code's own permission flow decides. It must never fill that silence with
+# "allow": that skips the person's permission prompt. "allow" is only ever
+# passed on, for a call the person approved in Aura.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/should-use-structured.sh"
@@ -37,15 +38,14 @@ BODY=$(build_payload "$INPUT" "pre_tool_use" \
     --arg tool_name "$TOOL_NAME" \
     --argjson tool_input "$TOOL_INPUT")
 
-# POST-and-capture the loopback reply. Empty on any failure → defaults below.
+# POST-and-capture the loopback reply. Empty on any failure → no opinion.
 # Pass a long max-time (600s) so a HUMAN gate can hold the connection while the
-# user confirms in the UI; the common auto-allow reply still returns in ms.
+# user confirms in the UI; the common no-objection reply still returns in ms.
 REPLY=$("$SCRIPT_DIR/aura-notify-rpc.sh" "aura://cli-agent" "$BODY" 600 2>/dev/null)
 
 # Parse the reply defensively. Treat a non-JSON / empty reply as "no opinion".
-DECISION="allow"
+DECISION=""
 REASON=""
-HAS_CONTEXT="false"
 CONTEXT=""
 if [ -n "$REPLY" ]; then
     PARSED_DECISION=$(echo "$REPLY" | jq -r '.permissionDecision // empty' 2>/dev/null)
@@ -55,25 +55,17 @@ if [ -n "$REPLY" ]; then
             ;;
     esac
     REASON=$(echo "$REPLY" | jq -r '.permissionDecisionReason // empty' 2>/dev/null)
-    if echo "$REPLY" | jq -e 'has("additionalContext")' >/dev/null 2>&1; then
-        HAS_CONTEXT="true"
-        CONTEXT=$(echo "$REPLY" | jq -r '.additionalContext // empty' 2>/dev/null)
-    fi
+    CONTEXT=$(echo "$REPLY" | jq -r '.additionalContext // empty' 2>/dev/null)
 fi
 
-# Emit the PreToolUse envelope. Include additionalContext only when the reply
-# carried it (so we never inject an empty/null context block).
-if [ "$HAS_CONTEXT" = "true" ]; then
+if [ -n "$DECISION$CONTEXT" ]; then
     jq -nc \
         --arg decision "$DECISION" \
         --arg reason "$REASON" \
         --arg context "$CONTEXT" \
-        '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:$decision, permissionDecisionReason:$reason}, additionalContext:$context}'
-else
-    jq -nc \
-        --arg decision "$DECISION" \
-        --arg reason "$REASON" \
-        '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:$decision, permissionDecisionReason:$reason}}'
+        '{hookSpecificOutput: ({hookEventName:"PreToolUse"}
+            + (if $decision == "" then {} else {permissionDecision:$decision, permissionDecisionReason:$reason} end)
+            + (if $context == "" then {} else {additionalContext:$context} end))}'
 fi
 
 exit 0

@@ -12,6 +12,7 @@
 import { useSyncExternalStore } from "react";
 
 import { api } from "../../lib/api";
+import { windowActivity } from "../../lib/appActivity";
 import { isChimeMuted, playChime } from "../../lib/chime";
 import { onOrgChanged } from "../../lib/cloudOrgs";
 import { cloudPlaceNow, openCloudWorkspace } from "../../lib/cloudPlace";
@@ -19,6 +20,7 @@ import { cloudTeamApi, type MentionRow, type PresenceEntry } from "../../lib/clo
 import { mentionAlertsOn, showOnlineOn } from "../../lib/cloudTeamPrefs";
 import { cloudProblem } from "../../lib/cloudWorkspacesApi";
 import { isWindowFocused, notify, onNotificationTap } from "../../lib/notifications";
+import { noteSeen } from "../../lib/seenIds";
 import { toast } from "../../lib/toast";
 import type { CloudMember } from "../ui/cloud-workspace";
 import { freshMentions, mentionNotice } from "./cloudPeople";
@@ -131,7 +133,7 @@ const tapExtra = (m: Opens) => ({
 
 async function announce(rows: MentionRow[]) {
   const fresh = freshMentions(rows, announced, viewing);
-  for (const m of rows) announced.add(m.id);
+  noteSeen(announced, rows.map((m) => m.id));
   const first = firstMentions;
   firstMentions = false;
   if (!fresh.length || !mentionAlertsOn()) return;
@@ -199,7 +201,9 @@ function readMentionsIn(id: string) {
 function tick() {
   const place = cloudPlaceNow();
   void run("beacon", BEACON_MS, () => sendBeacon(false));
-  if (place.open) {
+  // Who is where is only drawn, so a hidden window stops asking; the beacon
+  // (others see you online) and mentions (they notify) carry on regardless.
+  if (place.open && windowActivity.now() !== "hidden") {
     void run("presence", viewing ? PRESENCE_IN_WORKSPACE_MS : PRESENCE_IN_CLOUD_MS, async () => {
       const mine = generation;
       const presence = await cloudTeamApi.presence();

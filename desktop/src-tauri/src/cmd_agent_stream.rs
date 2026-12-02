@@ -397,7 +397,7 @@ pub async fn agent_stream_send(
             cmd.arg("--mcp-config")
                 .arg(&cfg_path)
                 .arg("--permission-prompt-tool")
-                .arg("mcp__aura_shell__permission_prompt");
+                .arg(crate::permission_bridge::PROMPT_TOOL);
         }
         if let Some(mode) = permission_mode.as_deref() {
             // Whitelist what we forward — claude rejects unknown values
@@ -921,27 +921,6 @@ pub(crate) fn parse_claude_line(line: &str, turn_id: &str) -> Vec<StreamEvent> {
     }
 }
 
-// Resolve the path to the `aura-shell-mcp` companion binary. Cargo
-// drops it next to the main aura-shell binary in `target/{profile}/`
-// for dev and inside the `Contents/MacOS/` bundle dir for release. We
-// never search PATH — using the same dir guarantees the shim version
-// matches the running shell version.
-fn mcp_bin_path() -> Option<PathBuf> {
-    let mut p = std::env::current_exe().ok()?;
-    p.pop();
-    let name = if cfg!(windows) {
-        "aura-shell-mcp.exe"
-    } else {
-        "aura-shell-mcp"
-    };
-    p.push(name);
-    if p.exists() {
-        Some(p)
-    } else {
-        None
-    }
-}
-
 // Write a per-channel claude MCP config JSON. We use a file (not the
 // inline-string form of `--mcp-config`) so the channel + socket env
 // vars don't have to survive shell quoting on Windows. Returns None if
@@ -955,7 +934,7 @@ fn write_mcp_config(channel: &str) -> Option<PathBuf> {
     // would silently not fire on tool calls. Warn loudly on those paths
     // instead of swallowing them, so a broken gate is diagnosable rather
     // than invisible.
-    let bin = mcp_bin_path()?;
+    let bin = crate::permission_bridge::shim()?;
     let sock = crate::cmd_permission_socket::socket_path();
     let Some(mut dir) = dirs::home_dir() else {
         eprintln!("[mcp-config] no home dir — claude will launch WITHOUT the permission gate");
@@ -972,17 +951,7 @@ fn write_mcp_config(channel: &str) -> Option<PathBuf> {
     }
     let mut path = dir;
     path.push(format!("mcp-{channel}.json"));
-    let cfg = json!({
-        "mcpServers": {
-            "aura_shell": {
-                "command": bin.to_string_lossy(),
-                "env": {
-                    "AURA_SHELL_SOCK": sock.to_string_lossy(),
-                    "AURA_SHELL_CHANNEL": channel,
-                }
-            }
-        }
-    });
+    let cfg = crate::permission_bridge::config(&bin, &sock, channel);
     let body = match serde_json::to_string_pretty(&cfg) {
         Ok(b) => b,
         Err(e) => {

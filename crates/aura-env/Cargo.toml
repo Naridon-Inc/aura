@@ -25,3 +25,9 @@ toml_edit  = "0.22"
 sha2       = "0.10"
 hex        = "0.4"
 base64     = "0.22"
+
+# A new workspace's build folders are shared from the checkout it was made
+# from (`warm`), which is one macOS call (`clonefile`) and a lock check. Other
+# systems start cold and need nothing.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

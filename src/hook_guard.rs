@@ -18,9 +18,10 @@
 //! * **Work with no ceiling.** The generated hook used to wrap `capture-context`
 //!   in `timeout 30`, which does nothing on macOS — `timeout` and `gtimeout` are
 //!   GNU coreutils and neither is installed by default, so every Mac fell
-//!   through to the unbounded branch. [`arm_time_budget`] puts the ceiling
-//!   inside the binary, where it works on every platform and, crucially, reaches
-//!   people whose hook file was written months ago and is never rewritten.
+//!   through to the unbounded branch. [`capture_budget`] puts the ceiling
+//!   inside the binary ([`crate::hook_limits`] enforces it), where it works on
+//!   every platform and, crucially, reaches people whose hook file was
+//!   written months ago and is never rewritten.
 
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -77,51 +78,22 @@ pub fn confirm(question: &str, default: bool, unattended: bool, consequence: &st
 /// How long a pre-commit gate may run before it gives up and lets the commit
 /// through. Overridable with `AURA_CAPTURE_TIMEOUT_SECS`; `0` disables the
 /// ceiling for anyone who would rather wait than lose a checkpoint.
-fn budget_from_env() -> Option<Duration> {
+///
+/// [`crate::hook_limits`] enforces it, and only when [`interactive`] is
+/// false: at a real terminal a human can see the spinner and press Ctrl-C,
+/// and may legitimately be sitting on a prompt for longer than the budget.
+/// Without a terminal there is nobody to notice, which is exactly where an
+/// unbounded gate turns into a frozen app. Running out exits **0** so git
+/// proceeds: this gate records meaning about a commit and warns about
+/// removals, so failing to finish it must cost the user a checkpoint, never
+/// their commit. The checkpoint is staged in one atomic write at the end, so
+/// leaving early is clean.
+pub(crate) fn capture_budget() -> Option<Duration> {
     let secs = std::env::var("AURA_CAPTURE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(60);
     (secs > 0).then(|| Duration::from_secs(secs))
-}
-
-/// Put a ceiling on a hook-side gate: after the budget elapses, say so and exit
-/// **0** so git proceeds with the commit.
-///
-/// Exiting zero is the deliberate choice. This gate is advisory — it records
-/// meaning about a commit and warns about removals — so failing to finish it
-/// must cost the user a checkpoint, never their commit. Blocking work behind an
-/// analysis that ran long is precisely the failure being fixed.
-///
-/// The watchdog is only armed when [`interactive`] is false. At a real terminal
-/// a human can see the spinner and press Ctrl-C, and may legitimately be sitting
-/// on a prompt for longer than the budget; killing that would be a regression.
-/// Without a terminal there is nobody to notice, which is exactly where an
-/// unbounded gate turns into a frozen app.
-///
-/// Returns whether a watchdog was armed, so callers can report it.
-pub fn arm_time_budget() -> bool {
-    if interactive() {
-        return false;
-    }
-    let Some(budget) = budget_from_env() else {
-        return false;
-    };
-
-    std::thread::spawn(move || {
-        std::thread::sleep(budget);
-        eprintln!(
-            "[Aura] Semantic analysis passed {}s and is still going, so it is being left behind \
-             and the commit continues. No checkpoint was recorded for this commit. Raise the \
-             ceiling with AURA_CAPTURE_TIMEOUT_SECS, or set it to 0 to wait however long it takes.",
-            budget.as_secs()
-        );
-        // The process is mid-analysis with nothing durable half-written — the
-        // checkpoint is staged in one atomic write at the end — so leaving now
-        // is clean.
-        std::process::exit(0);
-    });
-    true
 }
 
 #[cfg(test)]
@@ -147,17 +119,21 @@ mod tests {
     fn budget_reads_the_env_and_falls_back_sanely() {
         // Explicit zero means "no ceiling, I'd rather wait".
         unsafe { std::env::set_var("AURA_CAPTURE_TIMEOUT_SECS", "0") };
-        assert!(budget_from_env().is_none());
+        assert!(capture_budget().is_none());
 
         unsafe { std::env::set_var("AURA_CAPTURE_TIMEOUT_SECS", "5") };
-        assert_eq!(budget_from_env(), Some(Duration::from_secs(5)));
+        assert_eq!(capture_budget(), Some(Duration::from_secs(5)));
+        // And it is the limit the hook watcher arms for the pre-commit gate.
+        let args: Vec<std::ffi::OsString> = vec!["aura".into(), "capture-context".into()];
+        let plan = crate::hook_limits::plan_for(&args).expect("capture-context is a hook command");
+        assert_eq!(plan.deadline, Some(Duration::from_secs(5)));
 
         // Anything unparseable must not silently disable the ceiling — that is
         // the failure mode this whole module exists to prevent.
         unsafe { std::env::set_var("AURA_CAPTURE_TIMEOUT_SECS", "soon") };
-        assert_eq!(budget_from_env(), Some(Duration::from_secs(60)));
+        assert_eq!(capture_budget(), Some(Duration::from_secs(60)));
 
         unsafe { std::env::remove_var("AURA_CAPTURE_TIMEOUT_SECS") };
-        assert_eq!(budget_from_env(), Some(Duration::from_secs(60)));
+        assert_eq!(capture_budget(), Some(Duration::from_secs(60)));
     }
 }

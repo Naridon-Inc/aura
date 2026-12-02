@@ -1,9 +1,9 @@
 use crate::models::{AstNode, SemanticHash, DependencyUri};
-use crate::lsp::LspClient;
-use crate::ecosystem::Ecosystem;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use tree_sitter::{Node, Parser};
+
+mod diff;
+pub use diff::DiffKey;
 
 /// Sentinel emitted in place of a node's own name inside its structural-id
 /// token stream, so a rename leaves the id unchanged.
@@ -42,7 +42,11 @@ pub struct SemanticParser {
     php_parser: Parser,
     swift_parser: Parser,
     kotlin_parser: Parser,
-    lsp_client: Option<LspClient>,
+    /// The Sovereign secret allowlist, read from the user config at most once
+    /// per parsed file (on the first definition that needs it), not once per
+    /// definition node. Reset by every `parse_file`, so a long-lived parser
+    /// still sees a config change on its next file.
+    secret_allowlist: std::cell::OnceCell<Vec<String>>,
 }
 
 impl SemanticParser {
@@ -94,13 +98,11 @@ impl SemanticParser {
         let mut kotlin_parser = Parser::new();
         kotlin_parser.set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())?;
 
-        let lsp_client = Some(LspClient::new(Ecosystem::detect()));
-
         Ok(Self {
             python_parser, rust_parser, ts_parser, tsx_parser, js_parser,
             go_parser, java_parser, csharp_parser, ruby_parser,
             cpp_parser, c_parser, php_parser, swift_parser, kotlin_parser,
-            lsp_client,
+            secret_allowlist: std::cell::OnceCell::new(),
         })
     }
 
@@ -117,7 +119,7 @@ impl SemanticParser {
     /// The one place an extension chooses a grammar. Both `parse_file` and
     /// `retrieve_node_source` route through here, so a language can never be
     /// wired to two different grammars in two different code paths.
-    fn parse_tree(&mut self, source_code: &str, ext: &str) -> Result<tree_sitter::Tree, Box<dyn std::error::Error>> {
+    pub(crate) fn parse_tree(&mut self, source_code: &str, ext: &str) -> Result<tree_sitter::Tree, Box<dyn std::error::Error>> {
         let tree = match ext {
             "py" => self.python_parser.parse(source_code, None).ok_or("Failed to parse Python tree")?,
             "rs" => self.rust_parser.parse(source_code, None).ok_or("Failed to parse Rust tree")?,
@@ -138,8 +140,42 @@ impl SemanticParser {
         Ok(tree)
     }
 
+    /// The node kinds that become graph nodes in each language: the one list
+    /// both the graph walk and the by-name lookups read, so a symbol the graph
+    /// knows is always a symbol a lookup can find.
+    pub(crate) fn is_target_block(ext: &str, kind: &str) -> bool {
+        match ext {
+            "py" => kind == "function_definition" || kind == "class_definition",
+            "rs" => kind == "function_item" || kind == "struct_item" || kind == "impl_item",
+            "ts" | "tsx" | "js" | "jsx" => kind == "function_declaration" || kind == "class_declaration" || kind == "method_definition" || kind == "arrow_function" || kind == "variable_declarator",
+            "go" => kind == "function_declaration" || kind == "method_declaration" || kind == "type_declaration",
+            "java" => kind == "method_declaration" || kind == "class_declaration" || kind == "interface_declaration" || kind == "constructor_declaration",
+            "cs" => kind == "method_declaration" || kind == "class_declaration" || kind == "interface_declaration" || kind == "struct_declaration" || kind == "constructor_declaration",
+            "rb" => kind == "method" || kind == "class" || kind == "module" || kind == "singleton_method",
+            "cpp" | "cc" | "cxx" | "hpp" => kind == "function_definition" || kind == "class_specifier" || kind == "struct_specifier" || kind == "template_declaration",
+            "c" | "h" => kind == "function_definition" || kind == "struct_specifier",
+            "php" => kind == "function_definition" || kind == "class_declaration" || kind == "method_declaration",
+            "swift" => kind == "function_declaration" || kind == "class_declaration" || kind == "struct_declaration" || kind == "protocol_declaration" || kind == "enum_declaration",
+            "kt" | "kts" => kind == "function_declaration" || kind == "class_declaration" || kind == "object_declaration" || kind == "interface_declaration",
+            _ => false,
+        }
+    }
+
+    /// The content hash the graph gives a node, taken over several nodes read
+    /// in order as one. For a single node it is exactly that node's
+    /// `AstNode::content_hash`, so a hash an agent read from the graph and a
+    /// hash a meaning edit checks are the same value.
+    pub(crate) fn content_hash_of(nodes: &[Node], source_code: &str) -> String {
+        let mut stream = String::new();
+        for node in nodes {
+            Self::canonical_token_stream(node, source_code, None, &mut stream);
+        }
+        format!("{}{}", CONTENT_HASH_PREFIX, sha256_hex16(&stream))
+    }
+
     pub fn parse_file(&mut self, source_code: &str, ext: &str) -> Result<Vec<AstNode>, Box<dyn std::error::Error>> {
         let tree = self.parse_tree(source_code, ext)?;
+        self.secret_allowlist = std::cell::OnceCell::new();
 
         let root_node = tree.root_node();
         let mut extracted_nodes = Vec::new();
@@ -150,56 +186,14 @@ impl SemanticParser {
 
     /// Diffs two sets of logical nodes to identify semantic changes (including renames/moves)
     pub fn diff_nodes(old_nodes: &[AstNode], new_nodes: &[AstNode]) -> Vec<(String, String)> {
-        let mut changes = Vec::new();
-        let mut matched_old_indices = HashSet::new();
-        let mut matched_new_indices = HashSet::new();
+        let old: Vec<DiffKey> = old_nodes.iter().map(DiffKey::of).collect();
+        let new: Vec<DiffKey> = new_nodes.iter().map(DiffKey::of).collect();
+        diff::diff_keys(&old, &new)
+    }
 
-        // Pass 1: Direct Match by Identifier (Name)
-        for (new_idx, new_node) in new_nodes.iter().enumerate() {
-            for (old_idx, old_node) in old_nodes.iter().enumerate() {
-                if !matched_old_indices.contains(&old_idx) && old_node.identifier == new_node.identifier && old_node.kind == new_node.kind {
-                    matched_old_indices.insert(old_idx);
-                    matched_new_indices.insert(new_idx);
-                    
-                    if old_node.content_hash != new_node.content_hash {
-                        changes.push((new_node.identifier.clone().unwrap_or_else(|| "anonymous".to_string()), "modified".to_string()));
-                    }
-                    break;
-                }
-            }
-        }
-
-        // Pass 2: Structural Match for Renames (Match by node_id)
-        for (new_idx, new_node) in new_nodes.iter().enumerate() {
-            if matched_new_indices.contains(&new_idx) { continue; }
-            
-            for (old_idx, old_node) in old_nodes.iter().enumerate() {
-                if !matched_old_indices.contains(&old_idx) && old_node.node_id == new_node.node_id {
-                    matched_old_indices.insert(old_idx);
-                    matched_new_indices.insert(new_idx);
-                    
-                    let old_name = old_node.identifier.clone().unwrap_or_else(|| "anonymous".to_string());
-                    let new_name = new_node.identifier.clone().unwrap_or_else(|| "anonymous".to_string());
-                    changes.push((format!("{} -> {}", old_name, new_name), "renamed".to_string()));
-                    break;
-                }
-            }
-        }
-
-        // Pass 3: Unmatched nodes are Added or Deleted
-        for (new_idx, new_node) in new_nodes.iter().enumerate() {
-            if !matched_new_indices.contains(&new_idx) {
-                changes.push((new_node.identifier.clone().unwrap_or_else(|| "anonymous".to_string()), "added".to_string()));
-            }
-        }
-
-        for (old_idx, old_node) in old_nodes.iter().enumerate() {
-            if !matched_old_indices.contains(&old_idx) {
-                changes.push((old_node.identifier.clone().unwrap_or_else(|| "anonymous".to_string()), "deleted".to_string()));
-            }
-        }
-
-        changes
+    /// The same diff over symbols that are not full nodes, such as outlines.
+    pub fn diff_keys(old: &[DiffKey], new: &[DiffKey]) -> Vec<(String, String)> {
+        diff::diff_keys(old, new)
     }
 
     /// Canonical token stream for a subtree. Only leaf tokens contribute
@@ -244,30 +238,16 @@ impl SemanticParser {
         if kind == "call" || kind == "call_expression" {
             if let Some(func_name_node) = node.child_by_field_name("function") {
                 let func_name = source_code[func_name_node.byte_range()].to_string();
-                
-                // Sprint 4: True Symbol Resolution
-                // Ask the LSP where this function actually lives
-                let uri = if let Some(ref lsp) = self.lsp_client {
-                    lsp.resolve_symbol(&func_name, "unknown.rs")
-                } else {
-                    None
-                };
 
-                dependencies.push(DependencyUri { name: func_name, uri });
+                // Where the callee is defined is not known from one file's
+                // syntax tree, so no location is recorded. Graph readers
+                // resolve the edge by name and say so in its confidence.
+                dependencies.push(DependencyUri { name: func_name, uri: None });
             }
         } else if kind == "import_statement" || kind == "import_from_statement" || kind == "use_declaration" {
             // Also track imports as hard dependencies
             let import_name = source_code[node.byte_range()].to_string();
-            let uri = if let Some(ref lsp) = self.lsp_client {
-                lsp.resolve_symbol(&import_name, "unknown.rs")
-            } else {
-                Some("system://import".to_string())
-            };
-
-            dependencies.push(DependencyUri { 
-                name: import_name, 
-                uri,
-            });
+            dependencies.push(DependencyUri { name: import_name, uri: None });
         }
 
         // Avoid recursing into strings or comments where hallucinated text might live
@@ -318,27 +298,13 @@ impl SemanticParser {
         };
 
         // Language-specific logic blocks
-        let is_target_block = match ext {
-            "py" => kind == "function_definition" || kind == "class_definition",
-            "rs" => kind == "function_item" || kind == "struct_item" || kind == "impl_item",
-            "ts" | "tsx" | "js" | "jsx" => kind == "function_declaration" || kind == "class_declaration" || kind == "method_definition" || kind == "arrow_function" || kind == "variable_declarator",
-            "go" => kind == "function_declaration" || kind == "method_declaration" || kind == "type_declaration",
-            "java" => kind == "method_declaration" || kind == "class_declaration" || kind == "interface_declaration" || kind == "constructor_declaration",
-            "cs" => kind == "method_declaration" || kind == "class_declaration" || kind == "interface_declaration" || kind == "struct_declaration" || kind == "constructor_declaration",
-            "rb" => kind == "method" || kind == "class" || kind == "module" || kind == "singleton_method",
-            "cpp" | "cc" | "cxx" | "hpp" => kind == "function_definition" || kind == "class_specifier" || kind == "struct_specifier" || kind == "template_declaration",
-            "c" | "h" => kind == "function_definition" || kind == "struct_specifier",
-            "php" => kind == "function_definition" || kind == "class_declaration" || kind == "method_declaration",
-            "swift" => kind == "function_declaration" || kind == "class_declaration" || kind == "struct_declaration" || kind == "protocol_declaration" || kind == "enum_declaration",
-            "kt" | "kts" => kind == "function_declaration" || kind == "class_declaration" || kind == "object_declaration" || kind == "interface_declaration",
-            _ => false,
-        };
+        let is_target_block = Self::is_target_block(ext, kind);
 
         if is_target_block {
             let content = &source_code[node.byte_range()];
 
             // Extract the name of the function/struct
-            let mut identifier = node.child_by_field_name("name").or_else(|| node.child_by_field_name("type")).map(|n| source_code[n.byte_range()].to_string());
+            let mut identifier = Self::block_name(node, source_code, ext);
             
             // Special handling for JS/TS variable declarators (e.g., const myFunc = () => {})
             if kind == "variable_declarator" && identifier.is_none() {
@@ -379,9 +345,10 @@ impl SemanticParser {
             
             if !is_sentinel_logic {
                 // Check if this specific node is on the Sovereign Allowlist
-                let config = crate::config::ConfigManager::load();
                 let is_allowed = if let Some(ref id) = identifier {
-                    config.secret_allowlist.contains(id)
+                    self.secret_allowlist
+                        .get_or_init(|| crate::config::ConfigManager::load().secret_allowlist)
+                        .contains(id)
                 } else {
                     false
                 };
@@ -524,31 +491,27 @@ impl SemanticParser {
         }
     }
 
+    /// The name a target block declares: its `name` field, else its `type`
+    /// field (an `impl` names the type it is for). A C or C++ function has no
+    /// name field, and its `type` is the return type, so its name is read
+    /// from the bottom of its declarator instead.
+    fn block_name(node: &Node, source_code: &str, ext: &str) -> Option<String> {
+        if node.kind() == "function_definition" && matches!(ext, "c" | "h" | "cpp" | "cc" | "cxx" | "hpp") {
+            return c_function_name(node, source_code);
+        }
+        node.child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("type"))
+            .map(|n| source_code[n.byte_range()].to_string())
+    }
+
     /// This node itself, when it is a named block called `target_identifier`.
     /// Children are the caller's business.
     fn node_source_here(&self, node: &Node, source_code: &str, ext: &str, target_identifier: &str) -> Option<(String, std::ops::Range<usize>)> {
         let kind = node.kind();
-        let is_target_block = match ext {
-            "py" => kind == "function_definition" || kind == "class_definition",
-            "rs" => kind == "function_item" || kind == "struct_item" || kind == "impl_item",
-            "ts" | "tsx" | "js" | "jsx" => kind == "function_declaration" || kind == "class_declaration" || kind == "method_definition" || kind == "arrow_function" || kind == "variable_declarator",
-            "go" => kind == "function_declaration" || kind == "method_declaration" || kind == "type_declaration",
-            "java" => kind == "method_declaration" || kind == "class_declaration" || kind == "interface_declaration" || kind == "constructor_declaration",
-            "cs" => kind == "method_declaration" || kind == "class_declaration" || kind == "interface_declaration" || kind == "struct_declaration" || kind == "constructor_declaration",
-            "rb" => kind == "method" || kind == "class" || kind == "module" || kind == "singleton_method",
-            "cpp" | "cc" | "cxx" | "hpp" => kind == "function_definition" || kind == "class_specifier" || kind == "struct_specifier" || kind == "template_declaration",
-            "c" | "h" => kind == "function_definition" || kind == "struct_specifier",
-            "php" => kind == "function_definition" || kind == "class_declaration" || kind == "method_declaration",
-            "swift" => kind == "function_declaration" || kind == "class_declaration" || kind == "struct_declaration" || kind == "protocol_declaration" || kind == "enum_declaration",
-            "kt" | "kts" => kind == "function_declaration" || kind == "class_declaration" || kind == "object_declaration" || kind == "interface_declaration",
-            _ => false,
-        };
+        let is_target_block = Self::is_target_block(ext, kind);
 
         if is_target_block {
-            let identifier_node = node.child_by_field_name("name").or_else(|| node.child_by_field_name("type"));
-            
-            if let Some(id_node) = identifier_node {
-                let node_name = &source_code[id_node.byte_range()];
+            if let Some(node_name) = Self::block_name(node, source_code, ext) {
                 if node_name == target_identifier {
                     // For variable declarators (like const playAudio = () => {}), we want to return the whole statement or at least the declarator
                     return Some((source_code[node.byte_range()].to_string(), node.byte_range()));
@@ -564,6 +527,32 @@ impl SemanticParser {
         }
 
         None
+    }
+}
+
+/// The name a C or C++ function definition declares, found under whatever
+/// wraps it in the declarator: `char *dup(...)`, `T &at(...)`, `int (f)(...)`,
+/// `auto f() -> T`. A qualified definition keeps its scope (`ns::f`,
+/// `Widget::draw`, `Widget::~Widget`), as it is written.
+fn c_function_name(node: &Node, source_code: &str) -> Option<String> {
+    let mut at = node.child_by_field_name("declarator")?;
+    loop {
+        at = match at.kind() {
+            "function_declarator" | "pointer_declarator" => at.child_by_field_name("declarator")?,
+            // No field names the inner declarator here; it is the one named
+            // child that is not an attribute or a qualifier.
+            "reference_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+                let mut cursor = at.walk();
+                let inner = at.named_children(&mut cursor).find(|c| {
+                    !matches!(
+                        c.kind(),
+                        "attribute_declaration" | "ms_call_modifier" | "ms_based_modifier" | "ms_pointer_modifier" | "type_qualifier"
+                    )
+                })?;
+                inner
+            }
+            _ => return Some(source_code[at.byte_range()].to_string()),
+        };
     }
 }
 
@@ -908,5 +897,61 @@ export function Separator() {
         assert!(!contains_word("TODOS", "TODO"));
         assert!(!contains_word("XTODO", "TODO"));
         assert!(!contains_word("TODO_LIST", "TODO"));
+    }
+
+    /// tree-sitter-rust before 0.24.2 read `raw` after `&` as the start of
+    /// `&raw const`/`&raw mut`, so an ordinary call like `f(&raw)` came out
+    /// as an ERROR node — 44 of this repository's 382 Rust files had one —
+    /// and whatever sat inside it was missing from the graph.
+    #[test]
+    fn a_reference_to_a_variable_called_raw_parses_clean() {
+        let source = "fn send(raw: &str) -> usize {\n    let raw = raw.trim();\n    count(&raw) + count(&raw[1..])\n}\n\nfn count(s: &str) -> usize {\n    s.len()\n}\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&tree_sitter_rust::LANGUAGE.into()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error(), "{}", tree.root_node().to_sexp());
+
+        let names: Vec<String> = SemanticParser::new()
+            .unwrap()
+            .parse_file(source, "rs")
+            .unwrap()
+            .into_iter()
+            .filter_map(|n| n.identifier)
+            .collect();
+        assert!(names.contains(&"send".to_string()) && names.contains(&"count".to_string()), "{names:?}");
+    }
+
+    /// The function names a C or C++ file defines, in order.
+    fn function_names(source: &str, ext: &str) -> Vec<String> {
+        SemanticParser::new()
+            .unwrap()
+            .parse_file(source, ext)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.kind == "function_definition")
+            .filter_map(|n| n.identifier)
+            .collect()
+    }
+
+    /// A C or C++ function definition has no `name` field, and its `type`
+    /// field is the return type — which every function used to be named
+    /// after, so a file of `int` functions read as one symbol called `int`.
+    #[test]
+    fn a_c_or_cpp_function_is_named_by_its_declarator_not_its_return_type() {
+        let c = "int add(int a, int b) {\n    return a + b;\n}\n\nchar *dup(const char *s) {\n    return 0;\n}\n\nstatic const struct point **corners(void) {\n    return 0;\n}\n";
+        assert_eq!(function_names(c, "c"), ["add", "dup", "corners"]);
+
+        let cpp = "namespace ns {\nint f() { return 1; }\n}\n\nint ns::g() { return 2; }\n\n\
+                   const std::string &Widget::label() const { return name_; }\n\n\
+                   Widget::~Widget() {}\n\n\
+                   template <typename T>\nT biggest(T a, T b) { return a > b ? a : b; }\n\n\
+                   auto later() -> int { return 3; }\n";
+        assert_eq!(function_names(cpp, "cpp"), ["f", "ns::g", "Widget::label", "Widget::~Widget", "biggest", "later"]);
+
+        // An edit that looks a function up by name finds it by that name.
+        let mut parser = SemanticParser::new().unwrap();
+        let (src, _) = parser.retrieve_node_source(c, "c", "dup").unwrap().expect("dup is found by its name");
+        assert!(src.starts_with("char *dup("), "{src}");
+        assert!(parser.retrieve_node_source(c, "c", "int").unwrap().is_none(), "nothing is called `int`");
     }
 }

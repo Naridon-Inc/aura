@@ -16,6 +16,7 @@ import { ManagerSurface } from "./manager/ManagerSurface";
 import { Terminal } from "./Terminal";
 import { invoke } from "@tauri-apps/api/core";
 import { api } from "../lib/api";
+import { useGovernorFocus } from "../lib/useGovernorFocus";
 import type { PopoutParams } from "../lib/popout";
 
 const TITLES: Record<PopoutParams["kind"], string> = {
@@ -101,6 +102,9 @@ function shortRoot(root: string): string {
 
 export function PopoutRoot({ params }: { params: PopoutParams }) {
   const [pinned, setPinned] = useState(false);
+  // A popped-out window shows its project too: agents there stay at full
+  // speed while the Mac is strained.
+  useGovernorFocus([params.root, params.cwd]);
 
   // Tag <html> so popout-scoped CSS (full-bleed, no app chrome) can apply.
   useEffect(() => {

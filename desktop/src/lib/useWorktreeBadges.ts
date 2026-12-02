@@ -27,7 +27,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type CloudPlacement, type PrSummary } from "./api";
 import { fetchPrList, pickBranchPr } from "./prsCache";
 import { fetchWorktreeDiffs } from "./worktreeDiffCache";
-import { useDocumentVisibility } from "./useDocumentVisibility";
+import { periodFor, useAppActivity } from "./appActivity";
 
 export type WorktreeBadge = {
   added: number;
@@ -110,7 +110,8 @@ export function useWorktreeBadges(
   groups: WorktreeGroup[],
 ): Record<string, WorktreeBadge> {
   const [badges, setBadges] = useState<Record<string, WorktreeBadge>>({});
-  const visible = useDocumentVisibility();
+  // Each refresh asks git for every worktree and `gh` for the PR list.
+  const every = periodFor(useAppActivity(), REFRESH_MS);
 
   // Stable dependency: the set of (root, path, branch) tuples. Re-runs
   // only when a worktree is added/removed or a branch changes, not on
@@ -244,16 +245,17 @@ export function useWorktreeBadges(
     }
 
     run();
-    // Hidden window → no interval. The effect re-runs when `visible` flips
-    // back, so returning to the app refreshes the roster right away rather
-    // than showing whatever it last painted until the next tick.
-    const id = visible ? setInterval(run, REFRESH_MS) : null;
+    // Slower behind another app, no interval while hidden. The effect re-runs
+    // when the pace changes, so returning to the app refreshes the roster
+    // right away rather than showing whatever it last painted until the next
+    // tick.
+    const id = every !== null ? setInterval(run, every) : null;
     return () => {
       cancelled = true;
       if (id !== null) clearInterval(id);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, visible]);
+  }, [key, every]);
 
   return badges;
 }

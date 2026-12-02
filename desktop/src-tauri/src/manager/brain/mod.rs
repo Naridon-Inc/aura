@@ -30,6 +30,8 @@ pub(crate) mod http;
 /// by every agent protocol Aura speaks natively (ACP, pi's rpc mode).
 pub(crate) mod jsonl_stdio;
 pub(crate) mod legacy;
+/// Ends a chat turn on the legacy route when the person presses Stop.
+pub(crate) mod turn_stop;
 /// Strips the terminal decoration a plain-text CLI (Kimi) draws around each
 /// message, so a chat bubble shows what the model wrote and nothing else.
 pub(crate) mod plain_cli_transcript;

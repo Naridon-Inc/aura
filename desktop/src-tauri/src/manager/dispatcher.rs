@@ -535,6 +535,7 @@ fn build_request(spec: &LaneSpec) -> ChatRequest {
         long_context: false,
         approval: None,
         output_style: None, // AURA-1296
+        permission_session: None,
     }
 }
 

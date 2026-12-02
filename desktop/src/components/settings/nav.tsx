@@ -171,7 +171,7 @@ export const REPO_SECTIONS: { id: RepoSection; label: string; keywords: string[]
 
 export const FOLDED_PAGES: FoldEntry[] = [
   { id: "editor", label: "Sounds and editor", into: "general", keywords: ["sound", "message", "huddle", "vim", "minimap", "sticky", "indent", "editor", "keybindings"] },
-  { id: "hud", label: "Floating HUD", into: "general", keywords: ["hud", "overlay", "floating", "capsule", "minimal", "always on top", "shape", "opacity", "glance", "sidebar", "fab", "desk pet"] },
+  { id: "hud", label: "Floating HUD", into: "general", keywords: ["hud", "overlay", "floating", "capsule", "minimal", "always on top", "shape", "opacity", "glance", "sidebar", "fab"] },
   { id: "identity", label: "You in each repository", into: "account", keywords: ["identity", "alias", "handle", "per-repo", "override", "mention", "team", "git"] },
   { id: "profiles", label: "Agent profiles", into: "account", keywords: ["profile", "profiles", "claude", "isolated", "default profile", "workspace"] },
   { id: "connected", label: "Connected services", into: "account", keywords: ["jira", "linear", "atlassian", "sync", "tasks", "issues", "oauth", "tracker", "beads", "import", "integration", "connect", "store", "anthropic", "openai", "gemini", "mercury", "secret", "key", "api key", "provider", "integrations"] },

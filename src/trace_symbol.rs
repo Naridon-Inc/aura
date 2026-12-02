@@ -30,13 +30,25 @@
 //! hang. A trace reads a bounded prefix and reports how much of the store it
 //! looked at, so a thin answer is legible as a thin answer rather than
 //! passing for an absence of history.
+//!
+//! Within that prefix it reads only what can hold a sighting. A save point
+//! built on the one before it changed only some files, and the symbol's
+//! hash in any other file is the one already seen — so only the oldest
+//! checkpoint of the window is read whole, and each newer one is read for
+//! the files it changed.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
-use git2::Repository;
+use git2::{Oid, Repository};
 
-use crate::checkpoint::SnapshotStore;
+use crate::checkpoint::{CheckpointData, CheckpointStore, SnapshotStore};
+use crate::checkpoint_stream::{CheckpointHeader, NodeFlow};
+use crate::checkpoint_walk::{self, Oversized, ReadBudget, Visit};
 use crate::function_history::FunctionHistory;
+use crate::models::AstNode;
+use crate::savepoint::read::Budget;
+use crate::savepoint::{Limits, SavePoint};
 
 /// How wide one reason may be on a timeline row before it is cut.
 pub const SUMMARY_WIDTH: usize = 96;
@@ -134,9 +146,8 @@ impl Trace {
 /// finds them.
 pub fn trace(repo: &Repository, symbol: &str, lookback: usize) -> Trace {
     let history = FunctionHistory::open();
-    let checkpoints = crate::checkpoint::CheckpointStore::latest_checkpoints(repo, lookback)
-        .unwrap_or_default();
-    let total = crate::checkpoint::CheckpointStore::count(repo);
+    let checkpoints = symbol_in_checkpoints(repo, symbol, lookback);
+    let total = CheckpointStore::count(repo);
     let intents = read_intents();
     let snapshots = SnapshotStore::get_all_snapshots();
     gather(
@@ -148,6 +159,94 @@ pub fn trace(repo: &Repository, symbol: &str, lookback: usize) -> Trace {
         checkpoints.len(),
         total,
     )
+}
+
+/// How long reading checkpoints for a trace may take.
+const TRACE_DEADLINE: Duration = Duration::from_secs(20);
+
+/// The newest `lookback` checkpoints, oldest first, each holding only the
+/// nodes named `symbol` that could be a sighting: every one in the oldest
+/// checkpoint, and in each newer one those in files it changed since the
+/// checkpoint before it. A checkpoint that cannot say what it changed since
+/// that one — a legacy note, a save point built on another — is read whole.
+fn symbol_in_checkpoints(repo: &Repository, symbol: &str, lookback: usize) -> Vec<CheckpointData> {
+    // Which checkpoints are in the window is decided from headers alone.
+    let mut window: Vec<(Oid, CheckpointHeader)> = Vec::new();
+    let budget = ReadBudget {
+        max_checkpoints: lookback,
+        max_note_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+        max_total_bytes: u64::MAX,
+        deadline: Some(Instant::now() + TRACE_DEADLINE),
+        oversized: Oversized::Skip,
+    };
+    checkpoint_walk::walk_recent(repo, CheckpointStore::NOTES_REF, &budget, |note| match note.header() {
+        Ok(header) => {
+            window.push((note.point.blob(), header));
+            Visit::Used
+        }
+        Err(_) => Visit::Unreadable,
+    });
+    window.sort_by_key(|(_, h)| h.written_at_ms());
+
+    let read = Budget::new(Limits {
+        max_piece_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+        max_bytes: u64::MAX,
+        deadline: Some(Instant::now() + TRACE_DEADLINE),
+        skip_oversized: true,
+    });
+    let named = |n: &AstNode| n.identifier.as_deref() == Some(symbol);
+    let mut out: Vec<CheckpointData> = Vec::new();
+    let mut previous: Option<String> = None;
+    for (blob, header) in window {
+        let Ok(point) = SavePoint::open(repo, blob) else { continue };
+        let nodes_tree = point.manifest().map(|m| m.pieces.nodes.clone());
+        let built_on_previous = previous.is_some()
+            && point.manifest().and_then(|m| m.pieces.base.as_ref()) == previous.as_ref();
+        let mut nodes: Vec<AstNode> = Vec::new();
+        let complete = match (built_on_previous, point.changes()) {
+            (true, Ok(Some(changes))) => changes.iter().filter_map(|c| c.new).all(|piece| {
+                match point.piece_nodes::<AstNode>(&read, piece) {
+                    Ok(list) => {
+                        nodes.extend(list.into_iter().filter(|n| named(n)));
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }),
+            _ => point
+                .nodes::<AstNode>(&read, &mut |n| {
+                    if named(&n) {
+                        nodes.push(n);
+                    }
+                    NodeFlow::More
+                })
+                .is_ok(),
+        };
+        if !complete {
+            // Past the deadline, what was read so far is the answer. A save
+            // point whose pieces did not come with this clone is passed
+            // over, and the next one is read whole.
+            if read.stopped().is_some() {
+                break;
+            }
+            previous = None;
+            continue;
+        }
+        previous = nodes_tree;
+        out.push(CheckpointData {
+            id: header.id,
+            agent_id: header.agent_id,
+            intent: header.intent,
+            ast_nodes: nodes,
+            timestamp: header.timestamp,
+            intent_vector: None,
+            intent_vector_model: None,
+            env_fingerprint: None,
+            file_oids: Default::default(),
+            scope: None,
+        });
+    }
+    out
 }
 
 /// One row of `.aura/intent_log.jsonl`, reduced to what a trace needs.
@@ -200,7 +299,7 @@ fn read_intents() -> Vec<IntentRow> {
 pub fn gather(
     symbol: &str,
     history: &FunctionHistory,
-    checkpoints: &[crate::checkpoint::CheckpointData],
+    checkpoints: &[CheckpointData],
     intents: &[IntentRow],
     snapshots: &[crate::checkpoint::FileSnapshot],
     checkpoints_read: usize,
@@ -227,7 +326,7 @@ pub fn gather(
     // previous capture of the same file. Every capture names every node it
     // saw, so reporting all of them would turn "this function was touched
     // three times" into three hundred identical lines.
-    let mut ordered: Vec<&crate::checkpoint::CheckpointData> = checkpoints.iter().collect();
+    let mut ordered: Vec<&CheckpointData> = checkpoints.iter().collect();
     ordered.sort_by_key(|c| c.written_at_ms());
     let mut last_hash: HashMap<String, String> = HashMap::new();
     for cp in ordered {

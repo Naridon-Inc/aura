@@ -103,6 +103,8 @@ pub fn create(
             eprintln!("[manager] task #{task_id}: nested repository {} not copied: {detail}", o.rel_path);
         }
     }
+    // The project's existing build, shared in while the task gets going.
+    crate::warm_start::warm_detached(Path::new(repo_root), &path);
     // Best-effort memory bridge — copy failures don't block dispatch.
     bridge_aura_memory(repo_root, &path, session_id);
     Ok(path_str)

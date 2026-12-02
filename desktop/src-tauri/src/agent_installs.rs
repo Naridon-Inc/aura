@@ -232,17 +232,10 @@ fn is_executable_file(p: &std::path::Path) -> bool {
 }
 
 /// First line of `<path> --version`, stdout preferred, stderr as fallback
-/// (several of these CLIs print their banner to stderr).
+/// (several of these CLIs print their banner to stderr). A copy that doesn't
+/// answer in time is ended and has no version.
 fn probe_version_at(path: &std::path::Path) -> Option<String> {
-    let out = std::process::Command::new(path).arg("--version").output().ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let pick = if stdout.is_empty() {
-        String::from_utf8_lossy(&out.stderr).trim().to_string()
-    } else {
-        stdout
-    };
-    let first = pick.lines().next().unwrap_or("").trim().to_string();
-    if first.is_empty() { None } else { Some(first) }
+    aura_agents::version_probe::first_line(path)
 }
 
 /// Pull the dotted number out of a `--version` line. Accepts the shapes

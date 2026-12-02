@@ -35,8 +35,9 @@ export function useChangesetSymbols(
       return;
     }
     let alive = true;
+    const leave = new AbortController();
     Promise.all(
-      commits.map((c) => fetchChangeNoteReport(repoRoot, c).catch(() => null)),
+      commits.map((c) => fetchChangeNoteReport(repoRoot, c, leave.signal).catch(() => null)),
     ).then((reports) => {
       if (!alive) return;
       const names = new Set<string>();
@@ -52,6 +53,7 @@ export function useChangesetSymbols(
     });
     return () => {
       alive = false;
+      leave.abort();
     };
   }, [repoRoot, commitKey]);
 
@@ -86,8 +88,9 @@ export function useChangesetSymbolsByFile(
       return;
     }
     let alive = true;
+    const leave = new AbortController();
     Promise.all(
-      commits.map((c) => fetchChangeNoteReport(repoRoot, c).catch(() => null)),
+      commits.map((c) => fetchChangeNoteReport(repoRoot, c, leave.signal).catch(() => null)),
     ).then((reports) => {
       if (!alive) return;
       const map: Record<string, ChangedSymbol[]> = {};
@@ -110,6 +113,7 @@ export function useChangesetSymbolsByFile(
     });
     return () => {
       alive = false;
+      leave.abort();
     };
   }, [repoRoot, commitKey]);
 

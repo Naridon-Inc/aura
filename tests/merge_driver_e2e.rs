@@ -5,14 +5,32 @@
 //! With the driver, the semantic union keeps both functions and the merge
 //! commits cleanly.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// A repository with a home beside it, in one temporary directory. `git`
+/// runs with that home, and so does the merge driver it starts, so the
+/// suite never writes to the real `~/.aura` or starts a resident there.
+fn place() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    std::fs::create_dir_all(dir.path().join("home")).expect("home dir");
+    (dir, repo)
+}
+
 fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+    let home = dir.parent().map(|p| p.join("home")).filter(|h| h.is_dir()).expect("a repo made by place()");
     Command::new("git")
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", &home)
+        .env("AURA_RUN_DIR", home.join("run"))
+        .env("AURA_RESIDENT", "0")
+        .env("AURA_NO_DAEMON", "1")
+        .env("DO_NOT_TRACK", "1")
+        .env_remove("AURA_RESIDENT_CHILD")
         .output()
         .unwrap_or_else(|e| panic!("git {:?} failed to spawn: {}", args, e))
 }
@@ -34,8 +52,8 @@ const BASE: &str = "use std::fmt;\n\nfn alpha() -> i32 {\n    1\n}\n\nfn beta() 
 fn real_git_merge_uses_driver_for_add_add() {
     let aura_bin = env!("CARGO_BIN_EXE_aura");
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let repo = dir.path();
+    let (_dir, repo) = place();
+    let repo = repo.as_path();
 
     git_ok(repo, &["init", "-b", "main"]);
     git_ok(repo, &["config", "user.email", "test@aura.test"]);
@@ -103,8 +121,8 @@ fn real_git_merge_uses_driver_for_add_add() {
 fn real_git_merge_conflicts_on_same_function() {
     let aura_bin = env!("CARGO_BIN_EXE_aura");
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let repo = dir.path();
+    let (_dir, repo) = place();
+    let repo = repo.as_path();
 
     git_ok(repo, &["init", "-b", "main"]);
     git_ok(repo, &["config", "user.email", "test@aura.test"]);

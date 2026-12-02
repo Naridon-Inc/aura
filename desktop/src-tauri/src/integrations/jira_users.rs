@@ -451,6 +451,7 @@ pub async fn reconcile_suggest(repo_root: &str) -> Result<Vec<ReconcileSuggestio
         long_context: false,
         approval: None,
         output_style: None, // AURA-1296
+        permission_session: None,
     };
 
     let raw = crate::cmd_loop::plan_collect(request).await?;

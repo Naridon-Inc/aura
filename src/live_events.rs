@@ -14,6 +14,10 @@ pub struct LiveEvent {
     pub repo: String,
     pub file_path: String,
     pub changes: Vec<FunctionChange>,
+    /// The text in `changes` came from marked rows only. False on an event
+    /// an older version buffered.
+    #[serde(default)]
+    pub text_checked: bool,
 }
 
 /// What happened to a specific function/class.

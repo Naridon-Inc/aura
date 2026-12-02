@@ -15,6 +15,8 @@ use colored::Colorize;
 use std::io::Write;
 use std::collections::HashMap;
 
+mod graph_read;
+
 #[derive(Deserialize)]
 pub struct WebhookPayload {
     pub snapshot_id: String,
@@ -82,7 +84,20 @@ async fn api_checkpoints() -> impl IntoResponse {
         Ok(r) => r,
         Err(e) => return Json(serde_json::json!({ "error": format!("Failed to open repository: {}", e) })),
     };
-    let checkpoints = CheckpointStore::get_all_checkpoints(&repo).unwrap_or_default();
+    // Headers only: the list shows who, when, why and how many nodes, and
+    // reading every checkpoint whole to show that held the store in memory.
+    let checkpoints: Vec<serde_json::Value> = graph_read::all_headers(&repo)
+        .into_iter()
+        .map(|h| {
+            serde_json::json!({
+                "id": h.id,
+                "agent_id": h.agent_id,
+                "intent": h.intent,
+                "timestamp": h.timestamp,
+                "node_count": h.node_count,
+            })
+        })
+        .collect();
     Json(serde_json::json!(checkpoints))
 }
 
@@ -125,8 +140,6 @@ async fn api_metrics() -> impl IntoResponse {
         Ok(r) => r,
         Err(e) => return Json(serde_json::json!({ "error": format!("Failed to open repository: {}", e) })),
     };
-    let checkpoints = CheckpointStore::get_all_checkpoints(&repo).unwrap_or_default();
-    
     // Rich churn tracking: count + last-seen metadata per node
     let mut churn_map: HashMap<String, (usize, serde_json::Value)> = HashMap::new();
 
@@ -144,41 +157,43 @@ async fn api_metrics() -> impl IntoResponse {
     // Also track dependency reference counts (how many nodes call this one)
     let mut ref_count_map: HashMap<String, usize> = HashMap::new();
 
-    for cp in &checkpoints {
-        for node in &cp.ast_nodes {
-            // Count incoming references
-            for dep in &node.dependencies {
-                *ref_count_map.entry(dep.name.clone()).or_insert(0) += 1;
-            }
-
-            if let Some(ref ident) = node.identifier {
-                if ident.len() <= 3
-                    || system_nodes.contains(ident.as_str())
-                    || ident.starts_with('{')
-                    || ident.starts_with('(')
-                    || ident.starts_with('[')
-                    || node.kind == "variable_declarator"
-                    || node.kind == "lexical_declaration"
-                    || node.kind == "assignment_expression"
-                {
-                    continue;
-                }
-                let entry = churn_map.entry(ident.clone()).or_insert((0, serde_json::json!({})));
-                entry.0 += 1;
-                // Keep the latest metadata for this node
-                entry.1 = serde_json::json!({
-                    "kind": node.kind,
-                    "file_path": node.file_path,
-                    "start_line": node.start_line,
-                    "end_line": node.end_line,
-                    "signature": node.signature,
-                    "doc_comment": node.doc_comment,
-                    "is_stub": node.is_stub,
-                    "dep_count": node.dependencies.len(),
-                });
-            }
+    // Newest checkpoint first, so the first metadata kept for a node is its
+    // latest.
+    let churn = graph_read::churn(&repo, |node| {
+        // Count incoming references
+        for dep in &node.dependencies {
+            *ref_count_map.entry(dep.name.clone()).or_insert(0) += 1;
         }
-    }
+
+        let Some(ident) = node.identifier.as_ref() else { return };
+        if ident.len() <= 3
+            || system_nodes.contains(ident.as_str())
+            || ident.starts_with('{')
+            || ident.starts_with('(')
+            || ident.starts_with('[')
+            || node.kind == "variable_declarator"
+            || node.kind == "lexical_declaration"
+            || node.kind == "assignment_expression"
+        {
+            return;
+        }
+        let entry = churn_map.entry(ident.clone()).or_insert((0, serde_json::Value::Null));
+        entry.0 += 1;
+        // The walk is newest first, so the first sighting is the latest
+        // metadata for this node.
+        if entry.1.is_null() {
+            entry.1 = serde_json::json!({
+                "kind": node.kind,
+                "file_path": node.file_path,
+                "start_line": node.start_line,
+                "end_line": node.end_line,
+                "signature": node.signature,
+                "doc_comment": node.doc_comment,
+                "is_stub": node.is_stub,
+                "dep_count": node.dependencies.len(),
+            });
+        }
+    });
 
     let mut churn_vec: Vec<_> = churn_map.into_iter().collect();
     churn_vec.sort_by(|a, b| (b.1).0.cmp(&(a.1).0));
@@ -221,16 +236,20 @@ async fn api_metrics() -> impl IntoResponse {
         }
     }
 
-    // Build node kind distribution from latest checkpoint
+    // Build node kind distribution from the newest checkpoint. (`last()` on
+    // the newest-first list this used to read was the oldest one.)
     let mut kind_dist: HashMap<String, usize> = HashMap::new();
-    if let Some(latest) = checkpoints.last() {
-        for node in &latest.ast_nodes {
+    let newest = graph_read::newest_graph(&repo);
+    if let Some(latest) = newest.as_ref() {
+        for node in &latest.nodes {
             *kind_dist.entry(node.kind.clone()).or_insert(0) += 1;
         }
     }
 
     Json(serde_json::json!({
-        "total_checkpoints": checkpoints.len(),
+        "total_checkpoints": CheckpointStore::count(&repo),
+        "checkpoints_read": churn.checkpoints,
+        "partial": churn.partial || newest.as_ref().is_some_and(|n| n.partial),
         "total_reviews": review_history.len(),
         "top_churned_nodes": top_churn_legacy,
         "top_churned_nodes_rich": top_churn,
@@ -247,12 +266,11 @@ async fn api_graph() -> impl IntoResponse {
     };
     // Use latest checkpoint for graph state. `last()` on a newest-first list
     // is the oldest one, so this drew the graph of the repo's first capture.
-    let checkpoints = CheckpointStore::latest_checkpoints(&repo, 1).unwrap_or_default();
-    let latest = checkpoints.first();
-    let ast_nodes = match latest {
-        Some(cp) => &cp.ast_nodes,
-        None => return Json(serde_json::json!({ "nodes": [], "edges": [] })),
+    // Read up to what a browser can draw; `partial` says when that cut it.
+    let Some(latest) = graph_read::newest_graph(&repo) else {
+        return Json(serde_json::json!({ "nodes": [], "edges": [] }));
     };
+    let ast_nodes = &latest.nodes;
 
     let system_nodes: std::collections::HashSet<&str> = [
         "fs", "path", "os", "http", "https", "url", "util", "crypto", "stream",
@@ -267,13 +285,12 @@ async fn api_graph() -> impl IntoResponse {
     let mut graph_nodes = Vec::new();
     let mut node_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // Count how many checkpoints each node appears in (churn)
+    // Count how many checkpoints each node appears in (churn). Only the
+    // newest one is read here, so every count is one.
     let mut churn_map: HashMap<String, usize> = HashMap::new();
-    for cp in &checkpoints {
-        for node in &cp.ast_nodes {
-            if let Some(ref ident) = node.identifier {
-                *churn_map.entry(ident.clone()).or_insert(0) += 1;
-            }
+    for node in ast_nodes {
+        if let Some(ref ident) = node.identifier {
+            *churn_map.entry(ident.clone()).or_insert(0) += 1;
         }
     }
 
@@ -323,7 +340,8 @@ async fn api_graph() -> impl IntoResponse {
     Json(serde_json::json!({
         "nodes": graph_nodes,
         "edges": edges,
-        "checkpoint_id": latest.map(|c| &c.id),
+        "checkpoint_id": latest.header.id,
+        "partial": latest.partial,
         "total_nodes": graph_nodes.len(),
         "total_edges": edges.len(),
     }))
@@ -336,8 +354,7 @@ async fn api_status() -> impl IntoResponse {
     // Reading every checkpoint to answer both is 4.7 GB on a repo this old.
     let latest = repo
         .as_ref()
-        .and_then(|r| CheckpointStore::latest_checkpoints(r, 1).ok())
-        .and_then(|c| c.into_iter().next());
+        .and_then(|r| CheckpointStore::latest_headers(r, 1).into_iter().next());
     let total_checkpoints = repo.as_ref().map(CheckpointStore::count).unwrap_or(0);
     let session = SessionManager::get_active_session();
     let memory = MemoryManager::compact_summary();
@@ -348,7 +365,7 @@ async fn api_status() -> impl IntoResponse {
             // `last()` here read the *oldest* checkpoint — the list is newest
             // first — so this reported the node count from the first capture
             // this repo ever took.
-            "logic_nodes_tracked": latest.as_ref().map(|c| c.ast_nodes.len()).unwrap_or(0),
+            "logic_nodes_tracked": latest.as_ref().map(|c| c.node_count).unwrap_or(0),
             "total_checkpoints": total_checkpoints,
             "total_snapshots": snapshots.len(),
             "strict_gatekeeper_mode": config.strict_gatekeeper_mode,

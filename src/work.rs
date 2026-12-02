@@ -149,13 +149,26 @@ fn resolve_start_point(from: Option<&str>, base: Option<&str>) -> Option<String>
     }
 }
 
-/// Create the worktree for `name`: returns `(slug, path, branch)`. Errors if
-/// the target path already exists or git refuses. Shared by `new` and `spawn`.
+/// A worktree just opened, with its build already shared in.
+struct Opened {
+    slug: String,
+    path: PathBuf,
+    branch: String,
+    warm: aura_env::WarmReport,
+}
+
+/// Create the worktree for `name`. Errors if the target path already exists
+/// or git refuses. Shared by `new` and `spawn`.
+///
+/// The project's build and package folders are copied for it while git writes
+/// the checkout (each needs about as long as the other) and put in place
+/// once git is done, before anything can build there, so opening waits for
+/// the longer of the two rather than both. See [`aura_env::with_checkout`].
 fn create_worktree(
     repo_root: &Path,
     name: Option<&str>,
     from: Option<&str>,
-) -> Result<(String, PathBuf, String), Box<dyn std::error::Error>> {
+) -> Result<Opened, Box<dyn std::error::Error>> {
     let slug = derive_slug(repo_root, name, from);
     let (path, branch) = paths_for(repo_root, &slug);
     if path.exists() {
@@ -194,17 +207,32 @@ fn create_worktree(
     if let Some(b) = &start_point {
         args.push(b.clone());
     }
-    let out = Command::new("git").args(&args).output()?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string().into());
-    }
+    let ((), warm) = aura_env::with_checkout(repo_root, &path, || -> Result<(), Box<dyn std::error::Error>> {
+        let out = Command::new("git").args(&args).output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string().into());
+        }
+        Ok(())
+    })?;
 
     // Seed the worktree with the project's `[copy] files` (e.g. `.env`,
     // `.env.local`). Best-effort: a missing/failed copy never aborts creation —
     // this is purely the "warmed copy can actually run" convenience.
     let _ = repo_settings::copy_files_into(repo_root, &path, &settings);
 
-    Ok((slug, path, branch))
+    Ok(Opened { slug, path, branch, warm })
+}
+
+/// The one line saying the new worktree's build and package folders
+/// (`target/`, `node_modules/`, …) were shared in from the original, so setup
+/// finds the packages installed and the first build reuses what is compiled.
+/// The copy shares storage with the original until either side writes; it is
+/// the worktree's own folder, never a target two trees build into.
+fn say_warm(report: &aura_env::WarmReport) {
+    if let Some(line) = report.line() {
+        let mark = if report.copied.is_empty() { "·".dimmed() } else { "✓".green() };
+        println!("  {} {}", mark, line);
+    }
 }
 
 /// Bring a fresh worktree to the environment the project declares, with the work
@@ -270,15 +298,16 @@ fn cmd_new(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Quiet mode stays pure (path only, for `cd "$(…)"`) — no setup, no chatter.
     if quiet {
-        let (_slug, path, _branch) = create_worktree(repo_root, name, from)?;
-        println!("{}", path.display());
+        let opened = create_worktree(repo_root, name, from)?;
+        println!("{}", opened.path.display());
         return Ok(());
     }
 
-    let (slug, path, branch) = create_worktree(repo_root, name, from)?;
+    let Opened { slug, path, branch, warm } = create_worktree(repo_root, name, from)?;
     println!("{} {}", "✓ opened".green().bold(), slug.bold());
     println!("  {}  {}", "branch".dimmed(), branch.cyan());
     println!("  {}    {}", "path".dimmed(), path.display().to_string().cyan());
+    say_warm(&warm);
     run_setup(repo_root, &path, &slug, &branch, no_setup);
     println!();
     println!(
@@ -315,10 +344,11 @@ fn cmd_spawn(
             "nothing to run — usage: aura work spawn <name> -- <command> [args…]".into(),
         );
     }
-    let (slug, path, branch) = create_worktree(repo_root, name, from)?;
+    let Opened { slug, path, branch, warm } = create_worktree(repo_root, name, from)?;
     println!("{} {}", "✓ opened".green().bold(), slug.bold());
     println!("  {}  {}", "branch".dimmed(), branch.cyan());
     println!("  {}    {}", "path".dimmed(), path.display().to_string().cyan());
+    say_warm(&warm);
     run_setup(repo_root, &path, &slug, &branch, no_setup);
     println!();
     println!("  {} {}", "▶ launching".green().bold(), cmd.join(" ").bold());
@@ -844,7 +874,7 @@ fn record_intent(repo_root: &Path, intent: &str, slug: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let entry = serde_json::json!({
+    let mut entry = serde_json::json!({
         "agent_id": "aura-work",
         "intent": intent,
         "intent_type": "Merge",
@@ -852,6 +882,7 @@ fn record_intent(repo_root: &Path, intent: &str, slug: &str) {
         "source": "aura work merge",
         "task_id": format!("work/{slug}"),
     });
+    crate::text_policy::stamp(&mut entry);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

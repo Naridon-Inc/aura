@@ -388,15 +388,21 @@ pub enum GraphSubcommands {
 }
 
 /// Compose the graph the ops run on: checkpoint nodes + reverse edges.
+/// A view read from only part of the history says so on stderr, so the
+/// answer on stdout (JSON included) keeps its shape.
 fn load_graph() -> Result<(Vec<AstNode>, String), Box<dyn std::error::Error>> {
     let repo = git2::Repository::open(".")?;
-    let checkpoints = crate::checkpoint::CheckpointStore::get_all_checkpoints(&repo)
-        .unwrap_or_default();
-    if checkpoints.is_empty() {
+    let view = crate::context_slice::load_graph_view(&repo);
+    if view.checkpoints == 0 {
         return Err("no checkpoints yet — the semantic graph is empty. Commit through Aura (or run `aura track`) so the graph has nodes to answer from.".into());
     }
-    let (nodes, version) = crate::context_slice::current_graph_view(&checkpoints, 30);
-    Ok((nodes, version))
+    if let Some(why) = &view.partial {
+        if view.nodes.is_empty() {
+            return Err(format!("the semantic graph could not be read. {why}").into());
+        }
+        eprintln!("note: this answer comes from part of the semantic graph. {why}");
+    }
+    Ok((view.nodes, view.version))
 }
 
 pub fn handle_graph_command(

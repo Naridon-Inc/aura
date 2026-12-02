@@ -250,7 +250,13 @@ fn node_key(node: &AstNode) -> Option<(String, String)> {
 /// RETAINED nodes (present on both sides). Added/deleted nodes are other
 /// gates' business; the blind spot this closes is the edge that vanishes
 /// while both endpoints survive.
-pub fn diff_edges(old_nodes: &[AstNode], new_nodes: &[AstNode]) -> EdgeDelta {
+///
+/// Either side may be any sequence of nodes, so a caller holding a graph in
+/// pieces passes the pieces it read without first copying them into one list.
+pub fn diff_edges<'o, 'n>(
+    old_nodes: impl IntoIterator<Item = &'o AstNode>,
+    new_nodes: impl IntoIterator<Item = &'n AstNode>,
+) -> EdgeDelta {
     let mut old_by_key: BTreeMap<(String, String), &AstNode> = BTreeMap::new();
     let mut old_by_ident: BTreeMap<String, &AstNode> = BTreeMap::new();
     for n in old_nodes {

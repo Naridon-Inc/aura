@@ -169,9 +169,11 @@ fn start_kind(
     ))
 }
 
-/// Right after a workspace is made: copy the repository's copy list in, then
-/// start its setup script (in the background — the workspace is usable while
-/// it runs). What was copied opens the setup log.
+/// Right after a workspace is made: copy the repository's copy list in (now,
+/// before any agent opens the copy), then on a thread share the project's
+/// existing build in and start its setup script, so setup finds the packages
+/// already installed. The workspace is usable throughout. The build line and
+/// what was copied open the setup log.
 pub fn begin_setup_after_create(app: &AppHandle, registry: &ScriptRegistry, repo_root: &str, worktree_path: &str) {
     let settings = crate::cmd_repo_settings::load_settings(Path::new(repo_root));
     let preface = if settings.copy_files.is_empty() {
@@ -185,7 +187,15 @@ pub fn begin_setup_after_create(app: &AppHandle, registry: &ScriptRegistry, repo
         )
         .log_lines()
     };
-    start_kind(registry, sink_for(app), repo_root, worktree_path, ScriptKind::Setup, preface);
+    let (app, registry) = (app.clone(), registry.clone());
+    let (root, path) = (repo_root.to_string(), worktree_path.to_string());
+    crate::warm_start::warm_in_background(Path::new(repo_root), Path::new(worktree_path), move |warmed| {
+        let mut preface = preface;
+        if let Some(line) = warmed.line() {
+            preface.insert(0, line);
+        }
+        start_kind(&registry, sink_for(&app), &root, &path, ScriptKind::Setup, preface);
+    });
 }
 
 /// How each of a workspace's scripts stands: running now, or how it last

@@ -3,7 +3,7 @@
 # Usage: aura-notify-rpc.sh <title> <body> [max_time]
 #
 # <max_time> (optional, default 2) is curl's --max-time in seconds. The
-# common auto-allow reply returns in milliseconds (curl returns the moment
+# common no-objection reply returns in milliseconds (curl returns the moment
 # the server replies), so a large value here is free for that path; only a
 # real HUMAN gate holds the connection open, and the gate path passes a long
 # value (e.g. 600) so the agent waits for confirmation instead of timing out.
@@ -22,8 +22,8 @@
 #
 # Best-effort: if Aura has not advertised protocol support, or the loopback
 # URL is unset/unreachable, this prints nothing and exits 0. Callers MUST
-# treat empty stdout as "no opinion" and default to allow / no-op — a hook
-# must never block the agent on an RPC failure.
+# treat empty stdout as "no opinion" and stay silent — a hook must neither
+# block the agent nor approve for the person on an RPC failure.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/should-use-structured.sh"

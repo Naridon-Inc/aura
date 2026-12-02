@@ -35,6 +35,7 @@ use super::super::{ChatRole, ManagerSession, PendingQuestion, QuestionKind, pers
 use super::super::distill;
 use super::super::tokens;
 use super::place::Place;
+use super::turn_stop::Shown;
 
 const MODEL: &str = "claude-sonnet-4-5-20250929";
 const MAX_TOKENS: u32 = 4096;
@@ -111,6 +112,9 @@ pub enum StreamDelta {
         options: Vec<String>,
         shape: QuestionKind,
     },
+    /// The person stopped the session. A `Done` always follows, for readers
+    /// that only need to know the turn is over.
+    Stopped,
     /// Model finished its turn (no more tool calls pending).
     Done,
     /// Surfaced when the brain hit an irrecoverable error (bad API key,
@@ -390,6 +394,7 @@ async fn run_anthropic(
         let mut blocks: Vec<BlockAccum> = vec![];
         let mut stop_reason: Option<String> = None;
         let mut response_id: Option<String> = None;
+        let mut shown = Shown::new(&state);
 
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
@@ -466,6 +471,7 @@ async fn run_anthropic(
                                 if let Some(b) = blocks.get_mut(idx) {
                                     b.text.push_str(t);
                                 }
+                                shown.text.push_str(t);
                                 emit(
                                     &app,
                                     &event_name,
@@ -559,6 +565,8 @@ async fn run_anthropic(
             })
             .collect::<Vec<_>>()
             .join("\n\n");
+        // From here the whole text is being saved.
+        shown.text.clear();
         if !assistant_text.is_empty() {
             append_assistant(&state, assistant_text);
         }
@@ -862,7 +870,7 @@ fn build_request(state: &Arc<Mutex<ManagerSession>>) -> (Vec<Value>, String) {
     (messages, system)
 }
 
-fn append_assistant(state: &Arc<Mutex<ManagerSession>>, text: String) {
+pub(super) fn append_assistant(state: &Arc<Mutex<ManagerSession>>, text: String) {
     let mut s = state.lock().unwrap();
     // WW-B1 — attribute the turn to the backend that actually produced it
     // so a mid-conversation swap is legible in the timeline. The legacy
@@ -1593,7 +1601,7 @@ CONTINUUM (Bucket M — your memory is durable across sessions and across models
 
 AUTO-PROTECTION (Bucket L — runs implicitly, do not duplicate manually). Every time the Manager dispatches a subagent with `--zones`:
   1. Each existing file in those zones is snapshotted with trigger `pre_dispatch_guard` BEFORE the worktree branches off. The snapshot ids land on `ManagerTask.pre_dispatch_snapshot_ids` and surface as a `↺ N snapshots` Badge on the TaskCard. The user can `aura rewind --task <id>` to revert every file the subagent touched in one shot.
-  2. One Manager-dispatch entry is appended to `<project_root>/.aura/intent_log.jsonl` with `agent_id="manager-<sid>#<task>"`, the verbatim todo text, the zone list, the a2a task id, and a `source="aura-shell-manager"` discriminator.
+  2. One Manager-dispatch entry is appended to `<project_root>/.aura/intent_log.jsonl` with `agent_id="manager-<sid>#<task>"`, the task id (never the task's text: the log is committed), the zone list, the a2a task id, and a `source="aura-shell-manager"` discriminator.
   3. The new subagent worktree's `.aura/` is seeded with `memory.json` (with `parent_session_id` injected) + the last 200 lines of `intent_log.jsonl` so the subagent's `aura ask` / `aura intents query` answer with the parent session's accumulated knowledge instead of a cold worktree.
 
   Concrete behavioural rule: you don't need to call `aura snapshot-file` or `aura log-intent` BEFORE a fan-out — it's already happening. You DO still need to log intent before YOUR own bash-edits (any `Edit`/`Write` you do in the Manager session itself, not via a subagent), since those don't go through the dispatch path.
@@ -1724,7 +1732,7 @@ async fn run_cli(
         None => crate::manager::view_note::prefixed(view.as_deref(), &last_user_text),
     };
 
-    let invocation = match provider.build_invocation(&InvokeRequest {
+    let mut invocation = match provider.build_invocation(&InvokeRequest {
         prompt: &full_prompt,
         mode: InvokeMode::StreamJson,
         resume_session_id: cli_session_id.as_deref(),
@@ -1755,6 +1763,7 @@ async fn run_cli(
         let s = state.lock().unwrap();
         s.projects.first().map(|p| p.root.clone()).unwrap_or_default()
     };
+    crate::permission_bridge::attach_chat(&provider_id, &mut invocation.args, &session_id, &project_root);
 
     let mut cmd = tokio::process::Command::new(&invocation.bin);
     cmd.args(&invocation.args)
@@ -1777,8 +1786,8 @@ async fn run_cli(
             .as_ref(),
     );
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let (mut child, mut tree) = match super::turn_stop::spawn_cli(&mut cmd) {
+        Ok(started) => started,
         Err(e) => {
             let msg =
                 super::engine_errors::humanize_cli_failure(&invocation.bin, -1, &e.to_string());
@@ -1797,7 +1806,7 @@ async fn run_cli(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut block_idx = 0usize;
-    let mut assistant_text = String::new();
+    let mut shown = Shown::new(&state);
     let mut captured_session_id: Option<String> = None;
 
     // A plain-text CLI prints for a terminal, so its answer arrives wrapped in
@@ -1818,7 +1827,7 @@ async fn run_cli(
                         captured_session_id.get_or_insert(sid);
                     }
                     if let Some(text) = parse_cli_text(&v) {
-                        assistant_text.push_str(&text);
+                        shown.text.push_str(&text);
                         emit(
                             &app,
                             &event_name,
@@ -1833,8 +1842,8 @@ async fn run_cli(
                         // turn before the tool runs — otherwise multiple
                         // rounds of "claude says X, runs Bash, says Y, runs
                         // Bash" all glue into one giant final turn.
-                        if !assistant_text.trim().is_empty() {
-                            append_assistant(&state, std::mem::take(&mut assistant_text));
+                        if !shown.text.trim().is_empty() {
+                            append_assistant(&state, std::mem::take(&mut shown.text));
                             persist_now(&state);
                             emit_session(&app, &session_id, &state);
                         }
@@ -1867,8 +1876,8 @@ async fn run_cli(
                         // assistant text; if we already streamed text deltas
                         // we ignore it (would double-print). Otherwise use it
                         // as the assistant turn.
-                        if assistant_text.trim().is_empty() {
-                            assistant_text = final_text.clone();
+                        if shown.text.trim().is_empty() {
+                            shown.text = final_text.clone();
                             emit(
                                 &app,
                                 &event_name,
@@ -1889,8 +1898,8 @@ async fn run_cli(
                     continue;
                 }
                 let line = transcript.line(&line);
-                assistant_text.push_str(&line);
-                assistant_text.push('\n');
+                shown.text.push_str(&line);
+                shown.text.push('\n');
                 emit(
                     &app,
                     &event_name,
@@ -1911,6 +1920,8 @@ async fn run_cli(
         }
     }
     let exit = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+    // Reaped: the pid can be somebody else's now.
+    tree.disarm();
 
     // claude/gemini sometimes invalidate cached session IDs (storage
     // wipe, version bump). Detect "no conversation found" and recover by
@@ -1927,11 +1938,12 @@ async fn run_cli(
             s.touch();
         }
         persist_now(&state);
+        shown.text.clear();
         // Recurse with no resume id — will rebuild prompt with preamble.
         return Box::pin(run_cli(app, session_id, state, provider_id)).await;
     }
 
-    if assistant_text.trim().is_empty() {
+    if shown.text.trim().is_empty() {
         // The engine finished without producing any visible answer. Never leave
         // the turn blank — that reads as "thought for a while, then nothing"
         // (the Antigravity symptom). Two shapes, both surfaced as one plain
@@ -1962,7 +1974,7 @@ async fn run_cli(
         if let Some(said) = engine_error {
             // It answered and then failed: the answer stands, and the failure
             // follows it as its own paragraph.
-            assistant_text.push_str(&format!("\n{said}\n"));
+            shown.text.push_str(&format!("\n{said}\n"));
             emit(
                 &app,
                 &event_name,
@@ -1972,7 +1984,7 @@ async fn run_cli(
                 },
             );
         }
-        append_assistant(&state, assistant_text);
+        append_assistant(&state, std::mem::take(&mut shown.text));
     }
 
     if let Some(sid) = captured_session_id {

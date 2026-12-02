@@ -5,7 +5,8 @@
 // The guard resolves a reason from three places and records which one it used
 // on `changeset.source` (agent_mutation_guard.rs:510-522):
 //
-//   session_prompt   the user's own words, read out of the live transcript
+//   session_prompt   a message came before the edit (older rows copied its
+//                    words; new rows never do)
 //   brain_inferred   Aura's model, handed the diff and asked to write the reason
 //   guard_auto_stub  nothing available — "<agent> edited N file(s)"
 //

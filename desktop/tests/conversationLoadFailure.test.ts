@@ -86,10 +86,10 @@ describe("a conversation that didn't open says so", () => {
     // tab, and a number on screen that grew instead of meaning something.
     const src = await readSrc("lib/managerStore.ts");
     expect(src).toContain("const GIVE_UP_AFTER = 5");
-    expect(src).toContain("if ((failed?.failures ?? 0) >= GIVE_UP_AFTER) return;");
+    expect(src).toContain("if ((failed?.failures ?? 0) >= GIVE_UP_AFTER) return null;");
     // And a file the backend says isn't there gets no five tries at all — the
     // watchdog stops on the verdict, not on the count.
-    expect(src).toContain("if (failed?.gone) return;");
+    expect(src).toContain("if (failed?.gone) return null;");
     // Giving up is only honest with a way back: Try again clears the record,
     // which restarts the watchdog as well as re-fetching once.
     const retry = src.slice(src.indexOf("export async function retryManagerSession"));

@@ -63,7 +63,6 @@ fn checkout_exists(name: &str) -> bool {
 /// `42`. Either half of the address may be omitted: agent alone means "any
 /// Codex, wherever"; checkout alone means "whoever is working in auckland".
 pub fn assign(task_ref: &str, agent: Option<&str>, worktree: Option<&str>) -> Value {
-    let root = board_root::board_dir();
     if paths::repo_root().is_none() {
         return json!({ "error": "not inside a git repository" });
     }
@@ -81,6 +80,9 @@ pub fn assign(task_ref: &str, agent: Option<&str>, worktree: Option<&str>) -> Va
             });
         }
     }
+    // Only after the request is known to be valid: opening the board can move
+    // rows between checkouts, and a refused request must not write.
+    let root = board_root::board_dir();
 
     let patch = TaskPatch {
         agent_assignee: agent.map(|a| Some(a.to_string())),

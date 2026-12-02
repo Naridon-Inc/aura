@@ -5,8 +5,9 @@
 // same feed *whenever the editor is visible*, without every FileTab spinning
 // up its own poll. This module owns ONE refcounted poll per repo root:
 // components subscribe via `useRadarPresence`, the first subscriber starts
-// the interval, the last one stops it. Polling pauses while the document is
-// hidden (same cadence discipline as useTeamRadar / usePresence).
+// the poll, the last one stops it. Each read starts the aura CLI and git, so
+// the poll slows while the window is behind another app and stops while it is
+// hidden (the same pace as useTeamRadar).
 //
 // Derivation, not raw feed: events are reduced to "who is on which file
 // right now" — latest live event per (actor, file), self excluded via the
@@ -14,8 +15,9 @@
 // after PRESENCE_TTL_MS. Committed/paused/abandoned events *clear* an
 // actor's claim on the file instead of contributing presence.
 
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { api, type RadarEvent } from "./api";
+import { pollWhileShown } from "./appActivity";
 
 /** One live "peer is on this file" fact, ready for pips and tooltips. */
 export type FilePresence = {
@@ -63,7 +65,8 @@ export function presenceColorFor(actor: string): string {
 type RepoState = {
   entries: FilePresence[];
   subscribers: Set<() => void>;
-  timer: number | null;
+  /** Ends the poll; null while nobody is subscribed. */
+  stop: (() => void) | null;
   inFlight: boolean;
 };
 
@@ -72,7 +75,7 @@ const repos = new Map<string, RepoState>();
 function stateFor(repoRoot: string): RepoState {
   let s = repos.get(repoRoot);
   if (!s) {
-    s = { entries: [], subscribers: new Set(), timer: null, inFlight: false };
+    s = { entries: [], subscribers: new Set(), stop: null, inFlight: false };
     repos.set(repoRoot, s);
   }
   return s;
@@ -174,19 +177,17 @@ async function refresh(repoRoot: string): Promise<void> {
 
 function startPolling(repoRoot: string): void {
   const s = stateFor(repoRoot);
-  if (s.timer != null) return;
-  void refresh(repoRoot);
-  s.timer = window.setInterval(() => {
-    if (document.hidden) return; // hold cadence while backgrounded
-    void refresh(repoRoot);
-  }, POLL_MS);
+  if (s.stop) return;
+  // Timed from the last read, so coming back to the window reads at once when
+  // a read fell due meanwhile — the first frame shown is not a stale one.
+  s.stop = pollWhileShown(() => void refresh(repoRoot), POLL_MS, { immediate: true });
 }
 
 function stopPolling(repoRoot: string): void {
   const s = repos.get(repoRoot);
-  if (!s || s.timer == null) return;
-  window.clearInterval(s.timer);
-  s.timer = null;
+  if (!s?.stop) return;
+  s.stop();
+  s.stop = null;
 }
 
 function subscribe(repoRoot: string, cb: () => void): () => void {
@@ -215,18 +216,5 @@ export function useRadarPresence(repoRoot: string | null | undefined): FilePrese
     [root],
   );
   const snapshot = useCallback(() => (root ? stateFor(root).entries : EMPTY), [root]);
-  const entries = useSyncExternalStore(subscribeRoot, snapshot);
-  // Resume immediately when the window becomes visible again — the interval
-  // skipped ticks while hidden, so the first foreground frame could be stale.
-  useEffect(() => {
-    if (!root) return;
-    const onVis = () => {
-      if (!document.hidden && stateFor(root).subscribers.size > 0) {
-        void refresh(root);
-      }
-    };
-    document.addEventListener("visibilitychange", onVis);
-    return () => document.removeEventListener("visibilitychange", onVis);
-  }, [root]);
-  return entries;
+  return useSyncExternalStore(subscribeRoot, snapshot);
 }

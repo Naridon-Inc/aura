@@ -95,6 +95,23 @@ relative_to_cwd() {
     fi
 }
 
+# What kind of change a shell command makes, and nothing else from it.
+#
+# The text of an intent row is committed with the repo and can sync to the
+# team, and a command's arguments are where tokens, passwords and commit
+# messages live. So every word printed here is one of the literals below:
+# nothing the agent typed can reach the output. Empty means not worth a row.
+# C locale because the command is cut by bytes, and BSD sed refuses half a
+# character.
+change_kind() {
+    printf '%s\n' "$1" | LC_ALL=C sed -n -E \
+        -e 's/^(rm|mv) .*/\1/p' \
+        -e 's/^(cp) .* .*/\1/p' \
+        -e 's/^(sed -i|npm install|yarn add|bun add).*/\1/p' \
+        -e 's/^(git (commit|reset|push|rebase|merge)).*/\1/p' \
+        | head -n 1
+}
+
 case "$TOOL" in
     # Patch tools carry their file names inside the patch text rather than in
     # an argument. Two spellings show up: codex's `*** Update File: path`
@@ -139,8 +156,9 @@ EOF
     # logging those would bury the edits they surround.
     bash | shell | Bash | Shell | run_terminal_cmd)
         CMD=$(printf '%s' "$ARGS" | jq -r '.command // .cmd // empty' 2>/dev/null | head -c 400)
-        if printf '%s' "$CMD" | grep -qE "^(rm |mv |sed -i|cp .* .*|git (commit|reset|push|rebase|merge)|npm install|yarn add|bun add)"; then
-            log_intent "$AGENT shell: $CMD"
+        KIND=$(change_kind "$CMD")
+        if [ -n "$KIND" ]; then
+            log_intent "$AGENT shell: $KIND"
         fi
         ;;
 esac

@@ -6,6 +6,10 @@ use directories::ProjectDirs;
 
 use crate::error::{Result, TermError};
 
+#[cfg(test)]
+#[path = "config_worktree_tests.rs"]
+mod worktree_tests;
+
 const QUALIFIER: &str = "dev";
 const ORG: &str = "aura";
 const APP: &str = "aura-proto";
@@ -202,8 +206,11 @@ pub fn git_is_dirty(cwd: &Path) -> bool {
 
 /// Create a new worktree for `branch_name` at `<repo>/.aura/worktrees/<slug>`.
 /// If the branch already exists, attach to it; otherwise create it from HEAD.
-/// Returns the absolute path of the new worktree on success.
-pub fn git_worktree_add(repo_root: &Path, branch_name: &str) -> Result<PathBuf> {
+/// Returns the absolute path of the new worktree on success, and what was
+/// shared into it: the project's build and package folders are copied while
+/// git writes the checkout and are in place before this returns, the same
+/// way `aura work new` does it ([`aura_env::with_checkout`]).
+pub fn git_worktree_add(repo_root: &Path, branch_name: &str) -> Result<(PathBuf, aura_env::WarmReport)> {
     let slug: String = branch_name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
@@ -221,30 +228,30 @@ pub fn git_worktree_add(repo_root: &Path, branch_name: &str) -> Result<PathBuf> 
         .map(|s| s.success())
         .unwrap_or(false);
 
-    let out = if branch_exists {
-        std::process::Command::new("git")
-            .args(["worktree", "add"])
-            .arg(&target)
-            .arg(branch_name)
-            .current_dir(repo_root)
-            .output()
-    } else {
-        std::process::Command::new("git")
-            .args(["worktree", "add", "-b", branch_name])
-            .arg(&target)
-            .current_dir(repo_root)
-            .output()
-    }
-    .map_err(TermError::Io)?;
+    let ((), warm) = aura_env::with_checkout(repo_root, &target, || {
+        let out = if branch_exists {
+            std::process::Command::new("git")
+                .args(["worktree", "add"])
+                .arg(&target)
+                .arg(branch_name)
+                .current_dir(repo_root)
+                .output()
+        } else {
+            std::process::Command::new("git")
+                .args(["worktree", "add", "-b", branch_name])
+                .arg(&target)
+                .current_dir(repo_root)
+                .output()
+        }
+        .map_err(TermError::Io)?;
 
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr).into_owned();
-        return Err(TermError::Config(format!(
-            "git worktree add failed: {}",
-            msg.trim()
-        )));
-    }
-    Ok(target)
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).into_owned();
+            return Err(TermError::Config(format!("git worktree add failed: {}", msg.trim())));
+        }
+        Ok(())
+    })?;
+    Ok((target, warm))
 }
 
 /// Current git branch for a working directory, or `None` if the directory is

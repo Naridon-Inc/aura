@@ -1,15 +1,26 @@
-use std::process::Command;
 use colored::Colorize;
 use crate::checkpoint::CheckpointStore;
+use crate::checkpoint_stream::CheckpointHeader;
+use crate::checkpoint_walk::{walk_recent_except, Oversized, ReadBudget, Visit, WalkStop};
 use crate::config::ConfigManager;
 use git2::Repository;
 use serde_json::json;
+use std::time::{Duration, Instant};
+
+#[path = "sync_merkle.rs"]
+mod merkle;
+use merkle::MerkleSelector;
+#[path = "sync_cursor.rs"]
+mod cursor;
+use cursor::FillCursor;
 
 /// How many graph nodes one sync may carry. The cloud upserts a row at a
 /// time, so an unbounded first push of a large repo would be a single request
 /// with tens of thousands of statements behind it — slow enough to time out,
-/// and repeated on every commit. Bounded, the graph fills in over a handful of
-/// commits instead, newest-changed first.
+/// and repeated on every commit. Bounded, the graph fills in over several
+/// syncs instead: newest-changed first, then the rest from where the last
+/// sync's fill stopped ([`FillCursor`]), so a repo of N nodes is all there
+/// after about N / 2,000 syncs.
 const MERKLE_MAX_NODES: usize = 2_000;
 
 /// How many nodes ride in one request.
@@ -21,6 +32,29 @@ const MERKLE_MAX_NODES: usize = 2_000;
 /// while the endpoint itself was healthy. Split, each request finishes in a
 /// couple of seconds and a failure costs one chunk instead of the whole push.
 const MERKLE_CHUNK: usize = 250;
+
+/// How long the post-commit sync may spend re-reading older notes, and how
+/// much it may inflate doing it. The hook's process lives until this returns,
+/// and the user's commit is what is waiting on it.
+const SYNC_READ_DEADLINE: Duration = Duration::from_secs(3);
+const SYNC_READ_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A checkpoint the caller has just written, so the sync does not read it
+/// back: its header is in hand, and its nodes are streamed from the object.
+#[derive(Clone)]
+pub struct FreshCheckpoint {
+    pub header: CheckpointHeader,
+    pub blob: git2::Oid,
+}
+
+/// What a graph push left behind, as precisely as it is known.
+enum HeldBack {
+    /// Every checkpoint was read, so the count is exact.
+    Exactly(usize),
+    /// Reading stopped early — the batch was full, or a limit was reached —
+    /// so the count is a floor, and `why` says what was not read.
+    AtLeast { count: usize, why: String },
+}
 
 /// Cross-Repo Tracing: The Global Brain Sync
 pub struct GlobalSync;
@@ -43,13 +77,21 @@ impl GlobalSync {
         reqwest::blocking::Client::new()
     }
 
-    /// Sync checkpoints to Aura Cloud
-    pub fn sync_checkpoints(repo_url: &str) {
+    /// Sync checkpoints to Aura Cloud.
+    ///
+    /// Only `fresh`, the checkpoint the caller just recorded, has its summary
+    /// sent. Older notes can quote a message or a command, and nothing in a
+    /// note says whether it does, so they are read for the graph alone:
+    /// newest first and within [`SYNC_READ_DEADLINE`] /
+    /// [`SYNC_READ_TOTAL_BYTES`], one note in memory at a time.
+    pub fn sync_checkpoints(repo_url: &str, fresh: Option<&FreshCheckpoint>) {
         let token = match Self::cloud_token() {
             Some(t) => t,
             None => {
-                // Fall back to legacy sync
-                Self::sync_remote(repo_url);
+                // Every checkpoint route needs a token. The caller checked the
+                // config for one; this is the case where the endpoint in use
+                // (`AURA_CLOUD_URL` without `AURA_CLOUD_TOKEN`) has none.
+                println!("{} Cloud sync skipped: no cloud token for this endpoint", "•".dimmed());
                 return;
             }
         };
@@ -62,15 +104,50 @@ impl GlobalSync {
             }
         };
 
-        let checkpoints = match CheckpointStore::get_all_checkpoints(&repo) {
-            Ok(c) => c,
-            Err(e) => {
-                println!("{} Failed to read checkpoints: {}", "✗".red(), e);
-                return;
-            }
-        };
+        let note_cap = CheckpointStore::GRAPH_NOTE_MAX_BYTES;
+        let mut found = 0usize;
+        let fill = FillCursor::open(Some(&repo), &Self::cloud_url(), &crate::repo_slug::canonical(repo_url));
+        let mut graph = MerkleSelector::new(MERKLE_MAX_NODES).filling_after(fill.get());
+        // Set when a note the graph needed could not be read. An older note
+        // must never stand in for a newer one: it would send stale hashes as
+        // the newest version of a node.
+        let mut graph_gap: Option<String> = None;
+        let mut graph_unfed = 0usize;
+        let mut already_read = Vec::new();
 
-        if checkpoints.is_empty() {
+        if let Some(f) = fresh {
+            found += 1;
+            already_read.push(f.blob);
+            if let Err(why) = merkle::feed_object(&repo, f.blob, note_cap, &mut graph) {
+                graph_gap = Some(why);
+            }
+        }
+
+        let budget = ReadBudget {
+            max_checkpoints: usize::MAX,
+            max_note_bytes: note_cap,
+            max_total_bytes: SYNC_READ_TOTAL_BYTES,
+            deadline: Some(Instant::now() + SYNC_READ_DEADLINE),
+            oversized: Oversized::Skip,
+        };
+        let report = walk_recent_except(&repo, CheckpointStore::NOTES_REF, &budget, &already_read, |note| {
+            let graph_wants = graph_gap.is_none() && note.skipped_before == 0 && !graph.is_full();
+            let header = if graph_wants {
+                merkle::feed_point(note.point, note.budget, &mut graph)
+            } else {
+                graph_unfed += 1;
+                note.header()
+            };
+            match header {
+                Ok(_) => {
+                    found += 1;
+                    Visit::Used
+                }
+                Err(_) => Visit::Unreadable,
+            }
+        });
+
+        if found == 0 {
             println!("  {} No checkpoints to sync", "↳".dimmed());
             return;
         }
@@ -78,8 +155,51 @@ impl GlobalSync {
         let cloud_url = Self::cloud_url();
         let client = Self::cloud_client();
 
-        let checkpoint_data: Vec<serde_json::Value> = checkpoints.iter().map(|cp| {
-            json!({
+        if let Some(cp) = fresh.map(|f| &f.header) {
+            Self::push_checkpoint_summary(&client, &cloud_url, &token, repo_url, cp);
+        }
+        if let Some(short) = report.shortfall(false) {
+            println!("  {} {} Older ones were not read for the graph this time.", "↳".dimmed(), short);
+        }
+
+        // The checkpoints carry the AST nodes the Console's Graph searches,
+        // so ship them in the same pass rather than leaving that table empty.
+        let why_short: Option<String> = if let Some(gap) = graph_gap {
+            Some(gap)
+        } else if !graph.is_full() && report.skipped_oversized + report.skipped_pieces > 0 {
+            Some(format!(
+                "a newer checkpoint is over the {} read limit, so nothing older was sent in its place",
+                crate::checkpoint_walk::human_bytes(note_cap)
+            ))
+        } else if graph_unfed > 0 || report.stop != WalkStop::Complete {
+            Some("older checkpoints were not read".to_string())
+        } else {
+            None
+        };
+        if graph.is_empty() {
+            if let Some(why) = why_short {
+                println!("  {} Graph sync skipped: {}.", "\u{21b3}".dimmed(), why);
+            }
+            return;
+        }
+        let stopped = graph.fill_stopped();
+        let (rows, dropped) = graph.finish();
+        let held = match why_short {
+            None => HeldBack::Exactly(dropped),
+            Some(why) => HeldBack::AtLeast { count: dropped, why },
+        };
+        let sending = rows.len();
+        let synced = Self::push_merkle(repo_url, rows, held);
+        if let Some(last) = stopped.filter(|_| synced >= sending) {
+            fill.set(&last);
+        }
+    }
+
+    /// What the cloud is sent about the checkpoint just written.
+    fn checkpoint_summary(repo_url: &str, cp: &CheckpointHeader) -> serde_json::Value {
+        json!({
+            "repo_full_name": crate::repo_slug::canonical(repo_url),
+            "checkpoints": [{
                 "commit_id": cp.id,
                 // Neither the branch nor a risk assessment is known here: this
                 // reads a Git note, and the note carries neither. Sending
@@ -89,20 +209,24 @@ impl GlobalSync {
                 // reads a missing label as unreviewed.
                 "branch": null,
                 "summary": cp.intent,
-                "ast_node_count": cp.ast_nodes.len(),
+                "ast_node_count": cp.node_count,
                 "data": {
                     "agent_id": cp.agent_id,
                     "timestamp": cp.timestamp,
                 }
-            })
-        }).collect();
+            }],
+        })
+    }
 
-        let payload = json!({
-            "repo_full_name": crate::repo_slug::canonical(repo_url),
-            "checkpoints": checkpoint_data,
-        });
-
-        println!("  {} Syncing {} checkpoints to Aura Cloud...", "↳".dimmed(), checkpoints.len());
+    fn push_checkpoint_summary(
+        client: &reqwest::blocking::Client,
+        cloud_url: &str,
+        token: &str,
+        repo_url: &str,
+        cp: &CheckpointHeader,
+    ) {
+        let payload = Self::checkpoint_summary(repo_url, cp);
+        println!("  {} Syncing this checkpoint to Aura Cloud...", "↳".dimmed());
 
         let res = client
             .post(format!("{}/api/v1/sync/checkpoints", cloud_url))
@@ -112,7 +236,7 @@ impl GlobalSync {
 
         match res {
             Ok(response) if response.status().is_success() => {
-                println!("{} Checkpoints synced to Aura Cloud.", "✓".green().bold());
+                println!("{} Checkpoint synced to Aura Cloud.", "✓".green().bold());
             }
             Ok(response) => {
                 println!("{} Cloud sync failed ({}). Data saved locally.", "⚠️".yellow(), response.status());
@@ -121,10 +245,6 @@ impl GlobalSync {
                 println!("{} Cloud sync error: {}. Operating offline.", "⚠️".yellow(), e);
             }
         }
-
-        // The checkpoints carry the AST nodes the Console's Graph searches,
-        // so ship them in the same pass rather than leaving that table empty.
-        Self::sync_merkle(repo_url, &checkpoints);
     }
 
     /// Mirror the repository's own commits into the cloud.
@@ -199,22 +319,6 @@ impl GlobalSync {
         }
     }
 
-    /// Push the semantic graph of the checkpoints we just synced.
-    ///
-    /// The Console's Graph tab searches `merkle_nodes`, and until now nothing
-    /// on any client ever wrote to it — the endpoint, the table and the search
-    /// UI all existed while the writer was simply missing. So Graph answered
-    /// "No matching nodes" for symbols the Intents tab was showing on the
-    /// screen beside it, which reads as a broken index rather than an empty
-    /// one.
-    ///
-    /// What crosses the wire is **metadata only**: a node id, a content hash,
-    /// the symbol's name, its kind and its file path. Never a line of source.
-    pub fn sync_merkle(repo_url: &str, checkpoints: &[crate::checkpoint::CheckpointData]) {
-        let (nodes, dropped) = Self::merkle_payload(checkpoints);
-        Self::push_merkle(repo_url, nodes, dropped);
-    }
-
     /// Push the code graph read straight from the working tree.
     ///
     /// [`Self::sync_merkle`] only ever runs from the post-commit hook, off the
@@ -239,13 +343,24 @@ impl GlobalSync {
             return 0;
         }
 
-        let (rows, dropped) = Self::merkle_payload_from_nodes(&nodes);
-        Self::push_merkle(repo_url, rows, dropped)
+        let repo = Repository::discover(repo_root).ok();
+        let fill = FillCursor::open(repo.as_ref(), &Self::cloud_url(), &crate::repo_slug::canonical(repo_url));
+        let (rows, dropped, stopped) = Self::merkle_fill_from_nodes(&nodes, fill.get());
+        let sending = rows.len();
+        let synced = Self::push_merkle(repo_url, rows, HeldBack::Exactly(dropped));
+        if let Some(last) = stopped.filter(|_| synced >= sending) {
+            fill.set(&last);
+        }
+        synced
     }
 
     /// The one place graph nodes cross the wire. Returns how many rows the
     /// cloud confirmed it wrote — zero for every kind of failure.
-    fn push_merkle(repo_url: &str, nodes: Vec<serde_json::Value>, dropped: usize) -> usize {
+    ///
+    /// The Console's Graph tab searches `merkle_nodes`. What crosses the wire
+    /// is **metadata only**: a node id, a content hash, the symbol's name, its
+    /// kind and its file path. Never a line of source.
+    fn push_merkle(repo_url: &str, nodes: Vec<serde_json::Value>, held: HeldBack) -> usize {
         let token = match Self::cloud_token() {
             Some(t) => t,
             None => return 0,
@@ -254,15 +369,29 @@ impl GlobalSync {
         if nodes.is_empty() {
             return 0;
         }
-        if dropped > 0 {
-            // Never let a cap be silent: a partial graph that claims to be
-            // whole is worse than one that says what it left behind.
-            println!(
-                "  {} Graph sync is sending the {} most recently changed nodes; {} older ones wait for a later commit.",
+        // Never let a cap be silent: a partial graph that claims to be
+        // whole is worse than one that says what it left behind.
+        match &held {
+            HeldBack::Exactly(0) => {}
+            HeldBack::Exactly(dropped) => println!(
+                "  {} Graph sync is sending {} nodes, changed ones first; {} others wait for later syncs.",
                 "\u{21b3}".dimmed(),
                 nodes.len(),
                 dropped
-            );
+            ),
+            HeldBack::AtLeast { count: 0, why } => println!(
+                "  {} Graph sync is sending {} nodes, changed ones first ({}).",
+                "\u{21b3}".dimmed(),
+                nodes.len(),
+                why
+            ),
+            HeldBack::AtLeast { count, why } => println!(
+                "  {} Graph sync is sending {} nodes, changed ones first; at least {} others wait for later syncs ({}).",
+                "\u{21b3}".dimmed(),
+                nodes.len(),
+                count,
+                why
+            ),
         }
 
         let cloud_url = Self::cloud_url();
@@ -328,106 +457,58 @@ impl GlobalSync {
         synced
     }
 
-    /// Flatten checkpoints into the wire shape the cloud upserts by
-    /// `(repo_id, node_id)`.
-    ///
-    /// Two things this has to get right:
-    ///
-    ///   * **One row per node id, newest wins.** A symbol appears in every
-    ///     checkpoint that touched it. Sending each copy would be N writes for
-    ///     one row and — because the upsert has no ordering — could leave the
-    ///     *oldest* hash on top.
-    ///
-    ///   * **`parent_hash` runs the other way from `children`.** The cloud's
-    ///     trace query walks upward (`mn.content_hash = t.parent_hash`), while
-    ///     a local node only knows the hashes of its children. So the parent
-    ///     link is inverted here, where the whole set is in hand.
+    /// The graph batch for checkpoints already in memory: the selector the
+    /// streaming sync feeds note by note, fed from a slice. Checkpoints are
+    /// taken newest first by their own timestamps, whatever order they arrive
+    /// in; see [`MerkleSelector`] for the rules.
+    #[cfg(test)]
     fn merkle_payload(
         checkpoints: &[crate::checkpoint::CheckpointData],
     ) -> (Vec<serde_json::Value>, usize) {
-        use std::collections::HashMap;
-
-        // node_id -> (written_at_ms, node). Newest checkpoint wins.
-        let mut newest: HashMap<&str, (u64, &crate::models::AstNode)> = HashMap::new();
-        // child content hash -> parent content hash.
-        let mut parent_of: HashMap<&str, &str> = HashMap::new();
-
-        for cp in checkpoints {
-            let at = cp.written_at_ms();
-            for node in &cp.ast_nodes {
-                for child in &node.children {
-                    parent_of.insert(child.as_str(), node.content_hash.as_str());
+        let mut order: Vec<&crate::checkpoint::CheckpointData> = checkpoints.iter().collect();
+        order.sort_by(|a, b| b.written_at_ms().cmp(&a.written_at_ms()));
+        let mut select = MerkleSelector::new(MERKLE_MAX_NODES);
+        for cp in order {
+            let fed: Result<(), std::convert::Infallible> = select.feed(|_, sink| {
+                for node in &cp.ast_nodes {
+                    sink(merkle::MerkleNode::of(node));
                 }
-                match newest.get(node.node_id.as_str()) {
-                    Some((seen, _)) if *seen >= at => {}
-                    _ => {
-                        newest.insert(node.node_id.as_str(), (at, node));
-                    }
-                }
-            }
+                Ok(())
+            });
+            let Ok(()) = fed;
         }
-
-        Self::merkle_rows(newest, parent_of)
+        select.finish()
     }
 
     /// The same wire shape, built from one flat set of nodes — a worktree
     /// scan, where every symbol was read in the same pass and there is no
-    /// "which checkpoint was newer" to settle.
+    /// "which checkpoint was newer" to settle. Fed to the selector as a single
+    /// checkpoint that is all fill: the 2,000 ids that follow `after`, so a
+    /// retry of a batch that did not land sends the same nodes and the sync
+    /// after one that did sends the next. Also returns where the fill stopped.
+    fn merkle_fill_from_nodes(
+        nodes: &[crate::models::AstNode],
+        after: Option<String>,
+    ) -> (Vec<serde_json::Value>, usize, Option<String>) {
+        let mut select = MerkleSelector::new(MERKLE_MAX_NODES).filling_after(after);
+        let fed: Result<(), std::convert::Infallible> = select.feed_fill(|_, sink| {
+            for node in nodes {
+                sink(merkle::MerkleNode::of(node));
+            }
+            Ok(())
+        });
+        let Ok(()) = fed;
+        let stopped = select.fill_stopped();
+        let (rows, dropped) = select.finish();
+        (rows, dropped, stopped)
+    }
+
+    /// The batch of a first scan, with no earlier fill to continue from.
+    #[cfg(test)]
     fn merkle_payload_from_nodes(
         nodes: &[crate::models::AstNode],
     ) -> (Vec<serde_json::Value>, usize) {
-        use std::collections::HashMap;
-
-        let mut newest: HashMap<&str, (u64, &crate::models::AstNode)> = HashMap::new();
-        let mut parent_of: HashMap<&str, &str> = HashMap::new();
-
-        for node in nodes {
-            for child in &node.children {
-                parent_of.insert(child.as_str(), node.content_hash.as_str());
-            }
-            // One timestamp for the whole scan, so the cap below falls back to
-            // the node_id tiebreak and a re-scan of an unchanged tree sends
-            // the same 2,000 nodes rather than a different arbitrary slice.
-            newest.insert(node.node_id.as_str(), (0, node));
-        }
-
-        Self::merkle_rows(newest, parent_of)
-    }
-
-    /// Turn the deduplicated node set into the rows the cloud upserts, capped
-    /// and ordered. Shared by both payload builders so the cap, the inverted
-    /// parent link and the field spelling have exactly one definition.
-    fn merkle_rows(
-        newest: std::collections::HashMap<&str, (u64, &crate::models::AstNode)>,
-        parent_of: std::collections::HashMap<&str, &str>,
-    ) -> (Vec<serde_json::Value>, usize) {
-        // The cloud upserts a row at a time, so a first sync of a large repo
-        // would otherwise be one enormous request on every commit. Keep the
-        // most recently changed nodes and let the rest arrive over the next
-        // few commits — the graph converges either way, and each push stays
-        // small enough to finish.
-        let mut ordered: Vec<(u64, &crate::models::AstNode)> = newest.into_values().collect();
-        ordered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.node_id.cmp(&b.1.node_id)));
-        let dropped = ordered.len().saturating_sub(MERKLE_MAX_NODES);
-        ordered.truncate(MERKLE_MAX_NODES);
-
-        let mut rows: Vec<serde_json::Value> = ordered
-            .into_iter()
-            .map(|(_, node)| {
-                json!({
-                    "node_id": node.node_id,
-                    "content_hash": node.content_hash,
-                    "identifier": node.identifier,
-                    "node_type": node.kind,
-                    "file_path": node.file_path,
-                    "parent_hash": parent_of.get(node.content_hash.as_str()),
-                })
-            })
-            .collect();
-
-        // A HashMap iterates in an arbitrary order; sorting keeps the request
-        // body stable so a retry is byte-identical and a diff is readable.
-        rows.sort_by(|a, b| a["node_id"].as_str().cmp(&b["node_id"].as_str()));
+        let (rows, dropped, _) = Self::merkle_fill_from_nodes(nodes, None);
         (rows, dropped)
     }
 
@@ -590,14 +671,12 @@ impl GlobalSync {
         Self::post_v2("memory", body);
     }
 
-    /// Push a zone claim.
-    pub fn push_zone(zone_path: &str, claim_type: &str) {
-        let body = json!({
-            "zone_path": zone_path,
-            "claim_type": claim_type,
-            "status": "active",
-        });
-        Self::post_v2("zones", body);
+    /// Whether a stored snapshot's trigger quotes the intent log. Older
+    /// watchers copied the latest row there, prompts included, and nothing
+    /// beside it says which. The snapshot is left out of a backfill whole:
+    /// the cloud's upsert overwrites `trigger`, so a substitute would too.
+    fn trigger_quotes_log(trigger: &str) -> bool {
+        trigger.starts_with("watcher:")
     }
 
     /// Backfill existing .aura/snapshots/*.json to the cloud. Returns count pushed.
@@ -621,6 +700,7 @@ impl GlobalSync {
         }
 
         let mut pushed = 0usize;
+        let mut held = 0usize;
         let url = format!("{}/api/v2/snapshots", Self::cloud_url());
         let client = Self::cloud_client();
 
@@ -647,13 +727,17 @@ impl GlobalSync {
             if file_path.is_empty() {
                 continue;
             }
+            let trigger = parsed["trigger"].as_str().unwrap_or("backfill");
+            if Self::trigger_quotes_log(trigger) {
+                held += 1;
+                continue;
+            }
             let sha = {
                 use sha2::{Digest, Sha256};
                 let mut h = Sha256::new();
                 h.update(content.as_bytes());
                 format!("{:x}", h.finalize())
             };
-            let trigger = parsed["trigger"].as_str().unwrap_or("backfill");
             let agent_id = parsed["agent_id"].as_str().unwrap_or("cli");
 
             let body = json!({
@@ -679,73 +763,14 @@ impl GlobalSync {
             }
         }
 
-        pushed
-    }
-
-    /// Legacy sync: push to the old endpoint and git microservice
-    pub fn sync_remote(repo_url: &str) {
-        println!("{} {} {}", "🌐".bold(), "Aura Global Brain: Syncing semantic checkpoints from".bold().blue(), repo_url.yellow());
-
-        let repo = match Repository::open(".") {
-            Ok(r) => r,
-            Err(e) => {
-                println!("{} Failed to open local repository: {}", "✗".red(), e);
-                return;
-            }
-        };
-
-        let checkpoint = match CheckpointStore::latest_checkpoint(&repo) {
-            Ok(checkpoint) => checkpoint,
-            Err(e) => {
-                println!("{} Failed to read checkpoints: {}", "✗".red(), e);
-                return;
-            }
-        };
-
-        if let Some(latest) = checkpoint.as_ref() {
-            println!("  {} Pushing local Merkle-Graph to Sovereign Vault...", "↳".dimmed());
-
-            let client = reqwest::blocking::Client::new();
-            let payload = json!({
-                "repo_id": repo_url,
-                "nodes": latest.ast_nodes.iter().map(|n| {
-                    json!({
-                        "node_id": n.node_id,
-                        "content_hash": n.content_hash,
-                        "identifier": n.identifier
-                    })
-                }).collect::<Vec<_>>()
-            });
-
-            let cloud_url = Self::cloud_url();
-            let res = client.post(format!("{}/v1/sync", cloud_url))
-                .json(&payload)
-                .send();
-
-            match res {
-                Ok(response) if response.status().is_success() => {
-                    println!("{} Local brain synced to cloud vault successfully.", "✓".green().bold());
-                },
-                _ => {
-                    println!("{} Failed to sync with cloud vault. Operating in offline mode.", "⚠️".yellow());
-                }
-            }
+        if held > 0 {
+            println!(
+                "  {} {} held on this machine: their labels quote the intent log, which older versions filled with prompts",
+                "↳".dimmed(),
+                held
+            );
         }
-
-        // Standard Git Sync
-        let safe_remote_name = repo_url.replace("https://", "").replace("http://", "").replace("/", "_");
-
-        println!("  {} Connecting to remote Git microservice...", "↳".dimmed());
-        let _ = Command::new("git")
-            .args(["remote", "add", &safe_remote_name, repo_url])
-            .output();
-
-        println!("  {} Fetching remote semantic metadata...", "↳".dimmed());
-        let _ = Command::new("git")
-            .args(["fetch", &safe_remote_name, "refs/heads/aura/checkpoints/v1:refs/remotes/aura_global/checkpoints/v1"])
-            .output();
-
-        println!("{} Merkle-Graph extended. External DependencyURIs will now resolve locally.", "✓".green().bold());
+        pushed
     }
 }
 
@@ -788,6 +813,35 @@ mod tests {
             env_fingerprint: None,
             file_oids: Default::default(),
             scope: None,
+        }
+    }
+
+    #[test]
+    fn a_sync_sends_the_words_of_the_checkpoint_just_written_and_no_other() {
+        let cp = CheckpointHeader {
+            id: "cp-new".to_string(),
+            agent_id: "claude".to_string(),
+            intent: "Retry with backoff".to_string(),
+            timestamp: 1_700_000_100_000,
+            node_count: 1,
+        };
+        let sent = GlobalSync::checkpoint_summary("https://example.invalid/o/r.git", &cp);
+        assert_eq!(sent["checkpoints"].as_array().map(Vec::len), Some(1));
+        assert_eq!(sent["checkpoints"][0]["summary"], "Retry with backoff");
+
+        // The graph still goes from older checkpoints, carrying none of their words.
+        let mut old = checkpoint(1_700_000_000_000, vec![node("n:a", "h", "a", &[])]);
+        old.intent = "FAKE7731 what I typed".to_string();
+        let (rows, _) = GlobalSync::merkle_payload(&[old]);
+        assert_eq!(rows.len(), 1);
+        assert!(!serde_json::json!(rows).to_string().contains("FAKE7731"));
+    }
+
+    #[test]
+    fn a_snapshot_backfill_holds_triggers_that_quote_the_log() {
+        assert!(GlobalSync::trigger_quotes_log("watcher:FAKE7731 what I typed"));
+        for plain in ["watcher", "backfill", "acp_proxy_pre_write", "mcp"] {
+            assert!(!GlobalSync::trigger_quotes_log(plain), "{plain}");
         }
     }
 
@@ -909,11 +963,11 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_scan_of_an_unchanged_tree_sends_the_same_batch_twice() {
+    fn a_retried_worktree_scan_sends_the_same_batch() {
         // Every node in a scan shares one timestamp, so the cap falls through
-        // to the node_id tiebreak. Without that the second run of `aura live
-        // sync graph` would push a different arbitrary 2,000 and the graph
-        // would churn instead of converge.
+        // to node-id order from where the last synced fill stopped. A batch
+        // that did not land leaves that position alone, so its retry must be
+        // the same 2,000 rather than a different arbitrary slice.
         let many: Vec<AstNode> = (0..MERKLE_MAX_NODES + 40)
             .map(|i| node(&format!("n:{i:05}"), &format!("h{i}"), &format!("sym{i}"), &[]))
             .collect();

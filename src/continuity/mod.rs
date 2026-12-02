@@ -109,6 +109,22 @@ pub fn run_carryover(
     Ok(())
 }
 
+/// What `aura handover` keeps off the cloud: everything somebody typed or
+/// logged. The block printed for the next agent still has it. The upload keeps
+/// what changed (files, symbols, branch, session facts).
+pub fn clear_recorded_text(carryover: &mut AuraCarryover) {
+    if let Some(session) = carryover.session.as_mut() {
+        session.first_prompt = None;
+        session.summary = None;
+    }
+    carryover.intents.clear();
+    for node in &mut carryover.touched_nodes {
+        node.intent.clear();
+    }
+    carryover.memory = None;
+    carryover.recent_turns.clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::model::*;
@@ -212,6 +228,29 @@ mod tests {
         // Working tree + a changed file render as elements.
         assert!(xml.contains("<working_tree"));
         assert!(xml.contains("src/auth.rs"));
+    }
+
+    #[test]
+    fn the_uploaded_handover_keeps_what_changed_and_none_of_what_was_said() {
+        let mut c = sample();
+        let said = "FAKE7731";
+        {
+            let s = c.session.as_mut().unwrap();
+            s.first_prompt = Some(said.into());
+            let summary = s.summary.as_mut().unwrap();
+            summary.intent = said.into();
+            summary.outcome = said.into();
+            summary.open_items = vec![said.into()];
+        }
+        c.intents[0].intent = said.into();
+        c.touched_nodes[0].intent = said.into();
+        c.recent_turns[0].text = said.into();
+        assert!(render::to_xml(&c).contains(said), "the local block is whole");
+
+        super::clear_recorded_text(&mut c);
+        let xml = render::to_xml(&c);
+        assert!(!xml.contains(said), "{xml}");
+        assert!(c.memory.is_none() && xml.contains("authenticate") && xml.contains("src/auth.rs"));
     }
 
     #[test]

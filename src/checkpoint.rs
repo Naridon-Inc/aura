@@ -1,6 +1,7 @@
 use git2::{Repository, Signature};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,8 @@ fn git_dir() -> PathBuf {
 }
 
 use crate::models::AstNode;
+use crate::savepoint::{self, Manifest, SaveMeta, SavePoint};
+use crate::savepoint::read::Budget;
 
 #[cfg(test)]
 #[path = "checkpoint_anchor_tests.rs"]
@@ -71,10 +74,16 @@ impl CheckpointData {
     /// When this checkpoint was written, in milliseconds since the epoch,
     /// with legacy seconds-valued checkpoints converted.
     pub fn written_at_ms(&self) -> u64 {
-        if self.timestamp < Self::MILLIS_FLOOR {
-            self.timestamp.saturating_mul(1000)
+        Self::millis_from(self.timestamp)
+    }
+
+    /// [`Self::written_at_ms`] for a stored timestamp on its own — for readers
+    /// that take a note's header without building the checkpoint.
+    pub fn millis_from(timestamp: u64) -> u64 {
+        if timestamp < Self::MILLIS_FLOOR {
+            timestamp.saturating_mul(1000)
         } else {
-            self.timestamp
+            timestamp
         }
     }
 
@@ -343,10 +352,55 @@ impl SnapshotStore {
     }
 }
 
+/// What a size-capped read of the newest checkpoint found
+/// ([`CheckpointStore::latest_checkpoint_capped`]).
+pub enum CappedCheckpoint {
+    /// The newest checkpoint, read in full because its note fit the cap.
+    Loaded(CheckpointData),
+    /// The newest checkpoint's note is larger than the cap and was left
+    /// unread. `bytes` is the note's stored (uncompressed) size.
+    TooLarge { bytes: u64 },
+    /// The write log holds no readable checkpoint.
+    Missing,
+}
+
+/// Names the checkpoint rather than printing it: a loaded one can hold millions
+/// of nodes.
+impl std::fmt::Debug for CappedCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CappedCheckpoint::Loaded(cp) => write!(
+                f,
+                "Loaded {{ id: {:?}, ast_nodes: {} }}",
+                cp.id,
+                cp.ast_nodes.len()
+            ),
+            CappedCheckpoint::TooLarge { bytes } => write!(f, "TooLarge {{ bytes: {bytes} }}"),
+            CappedCheckpoint::Missing => write!(f, "Missing"),
+        }
+    }
+}
+
+
+/// A staged save point written as a note blob, not yet attached.
+pub struct Staged {
+    pub header: crate::checkpoint_stream::CheckpointHeader,
+    /// The manifest blob that becomes the note.
+    pub blob: git2::Oid,
+    /// Its pieces commit, linked into the notes ref's history on attach.
+    pub link: git2::Oid,
+}
+
+#[cfg(test)]
+/// Read the note in `blob` as a whole checkpoint, whichever form it is in.
+fn read_note(repo: &Repository, blob: git2::Oid) -> Option<CheckpointData> {
+    SavePoint::open(repo, blob).ok()?.load(&Budget::unlimited()).ok()
+}
+
 pub struct CheckpointStore;
 
 impl CheckpointStore {
-    const NOTES_REF: &'static str = "refs/notes/aura";
+    pub const NOTES_REF: &'static str = "refs/notes/aura";
 
     /// Version stamp carried in every `file_oids` value.
     ///
@@ -356,7 +410,11 @@ impl CheckpointStore {
     /// the hashing changes, and every cached entry stops matching, so the next
     /// capture re-parses from source instead of trusting a stale AST.
     // Version 3 refreshes is_stub, including markers nested in executable expressions.
-    pub const AST_CACHE_VERSION: u32 = 3;
+    ///
+    /// 4: a save point holds the indexed bytes. Version 3 parsed the working
+    /// copy, so its pieces can hold text that was never committed and must
+    /// not be reused.
+    pub const AST_CACHE_VERSION: u32 = 4;
 
     /// Build a `file_oids` value from a git blob OID.
     ///
@@ -367,59 +425,161 @@ impl CheckpointStore {
         format!("v{}:{}", Self::AST_CACHE_VERSION, blob_oid)
     }
 
-    /// Save the checkpoint data locally in a temp file during pre-commit
-    pub fn stage_checkpoint(data: &CheckpointData) -> Result<(), Box<dyn std::error::Error>> {
-        let json = serde_json::to_string_pretty(data)?;
-        fs::write(git_dir().join("AURA_CTX.json"), json)?;
+    /// A whole checkpoint staged by a capture from before save points.
+    fn staged_path() -> PathBuf {
+        git_dir().join("AURA_CTX.json")
+    }
+
+    /// The staged save point: a manifest whose pieces are already in the
+    /// object store. A different name from the legacy file on purpose — an
+    /// older `persist-checkpoint` looks only at that one, so it can never
+    /// attach a manifest without the link that keeps its pieces alive.
+    fn save_point_path() -> PathBuf {
+        git_dir().join("AURA_SAVEPOINT.json")
+    }
+
+    /// The staged file to persist — the newer of the two when both are
+    /// there, which only happens when two builds take turns.
+    fn staged_file() -> Option<(PathBuf, bool)> {
+        Self::staged_file_in(&git_dir())
+    }
+
+    /// [`Self::staged_file`] in the git directory `git_dir`.
+    fn staged_file_in(git_dir: &Path) -> Option<(PathBuf, bool)> {
+        let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+        let manifest = git_dir.join("AURA_SAVEPOINT.json");
+        let legacy = git_dir.join("AURA_CTX.json");
+        match (modified(&manifest), modified(&legacy)) {
+            (Some(m), Some(l)) if l > m => Some((legacy, false)),
+            (Some(_), _) => Some((manifest, true)),
+            (None, Some(_)) => Some((legacy, false)),
+            (None, None) => None,
+        }
+    }
+
+    /// Stage a captured save point for the post-commit hook to attach.
+    /// Written beside the real file and renamed over it, so a reader never
+    /// sees half a manifest.
+    pub fn stage_save_point(manifest: &Manifest) -> Result<(), Box<dyn std::error::Error>> {
+        let path = Self::save_point_path();
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, manifest.to_vec()?)?;
+        fs::rename(&tmp, &path)?;
+        // Anything an older capture staged is superseded by this one.
+        let _ = fs::remove_file(Self::staged_path());
         Ok(())
     }
 
-    /// Read the staged checkpoint data
-    pub fn read_staged() -> Result<Option<CheckpointData>, Box<dyn std::error::Error>> {
-        let path = git_dir().join("AURA_CTX.json");
-        if !path.exists() {
-            return Ok(None);
-        }
-        let json = fs::read_to_string(&path)?;
-        let data: CheckpointData = serde_json::from_str(&json)?;
-        Ok(Some(data))
+    /// Stage a whole checkpoint: it is cut into pieces first, so what is
+    /// staged is a save point like any other.
+    pub fn stage_checkpoint(repo: &Repository, data: &CheckpointData) -> Result<(), Box<dyn std::error::Error>> {
+        let pieces = savepoint::legacy::pieces_of(repo, data)?;
+        Self::stage_save_point(&Manifest::new(SaveMeta::of(data), pieces))
     }
 
-    /// Clean up the staged checkpoint
-    pub fn cleanup_staged() {
-        let _ = fs::remove_file(git_dir().join("AURA_CTX.json"));
+    /// The staged checkpoint's id, read from the first bytes of the file.
+    pub fn staged_id() -> Option<String> {
+        Self::staged_id_in(&git_dir())
     }
 
-    /// Persist the staged checkpoint permanently into Git Notes attached to the current HEAD
-    pub fn commit_staged(repo: &Repository) -> Result<(), Box<dyn std::error::Error>> {
-        let data = match Self::read_staged()? {
-            Some(d) => d,
-            None => return Ok(()), // Nothing to commit
+    /// The id staged in the git directory `git_dir`: a staged save point's,
+    /// or a whole checkpoint's staged by an older capture.
+    pub fn staged_id_in(git_dir: &Path) -> Option<String> {
+        let (path, _) = Self::staged_file_in(git_dir)?;
+        let file = fs::File::open(path).ok()?;
+        crate::checkpoint_stream::id_from_reader(io::BufReader::with_capacity(8 * 1024, file))
+    }
+
+    /// The staged save point as a note blob, ready to attach. A whole
+    /// checkpoint staged by an older capture is cut into pieces on the way,
+    /// one file's nodes at a time. `None` when nothing is staged.
+    ///
+    /// The pieces commit must already be in this repository: a manifest is
+    /// never attached naming pieces that are not there.
+    pub fn staged_blob(repo: &Repository) -> Result<Option<Staged>, Box<dyn std::error::Error>> {
+        let Some((path, is_manifest)) = Self::staged_file() else { return Ok(None) };
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
-        
-        if let Ok(head) = repo.head().and_then(|r| r.peel_to_commit()) {
-            Self::add_note(repo, &head, &data)?;
+        let manifest = if is_manifest {
+            Manifest::from_slice(&bytes)?
+        } else {
+            let (meta, pieces) = savepoint::legacy::pieces_of_note(repo, &bytes)?;
+            Manifest::new(meta, pieces)
+        };
+        drop(bytes);
+        Ok(Some(Self::manifest_blob(repo, &manifest)?))
+    }
+
+    /// Write `manifest` as a note blob, once its pieces commit is confirmed
+    /// to be in the object store.
+    fn manifest_blob(repo: &Repository, manifest: &Manifest) -> Result<Staged, Box<dyn std::error::Error>> {
+        let link = manifest.pieces_commit()?;
+        if let Err(e) = repo.find_commit(link) {
+            return Err(format!("the save point's pieces ({link}) are not in this repository: {e}").into());
         }
-        
-        Self::cleanup_staged();
+        let blob = repo.blob(&manifest.to_vec()?)?;
+        Ok(Staged { header: manifest.header(), blob, link })
+    }
+
+    /// Attach a staged save point as HEAD's note, linking its pieces into
+    /// the notes ref's history. `None` when there is no HEAD commit yet to
+    /// attach it to.
+    pub fn note_on_head(repo: &Repository, staged: &Staged) -> Result<Option<git2::Oid>, Box<dyn std::error::Error>> {
+        let head = match repo.head().and_then(|r| r.peel_to_commit()) {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        let sig = Signature::now("Aura Agent", "ai@aura.vcs")?;
+        let at = crate::checkpoint_stream::write_note_blob_linked(
+            repo,
+            Self::NOTES_REF,
+            head.id(),
+            staged.blob,
+            &sig,
+            Some(staged.link),
+        )?;
+        Ok(Some(at))
+    }
+
+    /// Clean up the staged checkpoint, in either form.
+    pub fn cleanup_staged() {
+        let _ = fs::remove_file(Self::save_point_path());
+        let _ = fs::remove_file(Self::staged_path());
+    }
+
+    /// Persist the staged checkpoint permanently into Git Notes attached to
+    /// the current HEAD. The staged file stays when there is no HEAD to attach
+    /// it to — it is then the only record of the checkpoint.
+    pub fn commit_staged(repo: &Repository) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(staged) = Self::staged_blob(repo)? else {
+            return Ok(()); // Nothing to commit
+        };
+        if Self::note_on_head(repo, &staged)?.is_some() {
+            Self::cleanup_staged();
+        }
         Ok(())
     }
 
-    /// Attach a semantic checkpoint as a Git Note to a specific commit
+    /// Attach a semantic checkpoint as a Git Note to a specific commit.
+    ///
+    /// The checkpoint is cut into pieces — one per file, stored once however
+    /// many save points share it — and the note is the small manifest that
+    /// names them. Overwrites any note already on this commit, as before.
     pub fn add_note(repo: &Repository, commit: &git2::Commit, data: &CheckpointData) -> Result<(), Box<dyn std::error::Error>> {
-        let json_payload = serde_json::to_string_pretty(data)?;
+        let pieces = savepoint::legacy::pieces_of(repo, data)?;
+        let staged = Self::manifest_blob(repo, &Manifest::new(SaveMeta::of(data), pieces))?;
         let signature = Signature::now("Aura Agent", "ai@aura.vcs")?;
-        
-        // Add the note to the refs/notes/aura namespace
-        repo.note(
-            &signature,
-            &signature,
-            Some(Self::NOTES_REF),
+        crate::checkpoint_stream::write_note_blob_linked(
+            repo,
+            Self::NOTES_REF,
             commit.id(),
-            &json_payload,
-            true, // Overwrite existing note
+            staged.blob,
+            &signature,
+            Some(staged.link),
         )?;
-        
         Ok(())
     }
 
@@ -431,7 +591,12 @@ impl CheckpointStore {
         Ok(())
     }
 
-    /// Retrieve all checkpoints from the repository by scanning Git Notes
+    /// Retrieve all checkpoints from the repository by scanning Git Notes.
+    ///
+    /// Kept for tests only, with the other readers that build whole
+    /// checkpoints in memory: every command reads through a save point, a
+    /// file at a time, or walks the newest notes within a budget.
+    #[cfg(test)]
     pub fn get_all_checkpoints(repo: &Repository) -> Result<Vec<CheckpointData>, Box<dyn std::error::Error>> {
         let mut checkpoints = Vec::new();
         
@@ -464,6 +629,7 @@ impl CheckpointStore {
     /// corrupt or foreign notes ref cannot turn into an unbounded walk.
     const WRITE_LOG_LOOKBACK: usize = 128;
 
+    #[cfg(test)]
     /// The most recently written checkpoint.
     ///
     /// Equivalent to `get_all_checkpoints(repo)?.into_iter().next()`, without
@@ -497,6 +663,7 @@ impl CheckpointStore {
         Ok(Self::latest_checkpoints(repo, 1)?.into_iter().next())
     }
 
+    #[cfg(test)]
     /// The newest `limit` checkpoints, newest first, without reading the rest.
     ///
     /// Almost every caller wants a bounded prefix — the latest one for a status
@@ -537,6 +704,7 @@ impl CheckpointStore {
         }
     }
 
+    #[cfg(test)]
     /// Walk `refs/notes/aura` backwards, newest first, reading the notes each
     /// commit touched until `limit` distinct checkpoints have been collected.
     ///
@@ -547,6 +715,44 @@ impl CheckpointStore {
     /// still producing checkpoints, and a corrupt or foreign notes ref still
     /// cannot turn into an unbounded walk.
     fn from_write_log(repo: &Repository, limit: usize) -> Vec<CheckpointData> {
+        Self::write_log_prefix(repo, limit, |blob| read_note(repo, blob), |cp| (cp.id.clone(), cp.written_at_ms()))
+    }
+
+    /// The newest `limit` checkpoints' headers, newest first — id, agent,
+    /// intent, time and node count, with no node read. Every note's header is
+    /// read when the write log cannot answer, one note at a time.
+    pub fn latest_headers(repo: &Repository, limit: usize) -> Vec<crate::checkpoint_stream::CheckpointHeader> {
+        use crate::checkpoint_stream::CheckpointHeader;
+        if limit == 0 {
+            return Vec::new();
+        }
+        let header = |blob: git2::Oid| SavePoint::open(repo, blob).ok()?.header().ok();
+        let found = Self::write_log_prefix(repo, limit, header, |h: &CheckpointHeader| (h.id.clone(), h.written_at_ms()));
+        if !found.is_empty() {
+            return found;
+        }
+        let mut all: Vec<CheckpointHeader> = Vec::new();
+        if let Ok(notes) = repo.notes(Some(Self::NOTES_REF)) {
+            for (blob, _) in notes.flatten() {
+                if let Some(h) = header(blob) {
+                    all.push(h);
+                }
+            }
+        }
+        all.sort_by(|a, b| b.written_at_ms().cmp(&a.written_at_ms()));
+        all.truncate(limit);
+        all
+    }
+
+    /// The walk behind [`Self::from_write_log`], over any reading of a note:
+    /// `read` turns a note blob into a `T`, and `key` names its checkpoint id
+    /// and write time.
+    fn write_log_prefix<T>(
+        repo: &Repository,
+        limit: usize,
+        read: impl Fn(git2::Oid) -> Option<T>,
+        key: impl Fn(&T) -> (String, u64),
+    ) -> Vec<T> {
         let Some(mut commit) = repo
             .find_reference(Self::NOTES_REF)
             .ok()
@@ -555,7 +761,7 @@ impl CheckpointStore {
             return Vec::new();
         };
 
-        let mut out: Vec<CheckpointData> = Vec::new();
+        let mut out: Vec<T> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut barren = 0usize;
 
@@ -569,26 +775,24 @@ impl CheckpointStore {
             // Normally exactly one note changed. More than one means a merge or
             // an import of somebody else's notes, so the batch is ordered among
             // itself before being taken.
-            let mut batch: Vec<CheckpointData> = Vec::new();
+            let mut batch: Vec<(String, u64, T)> = Vec::new();
             for delta in diff.deltas() {
                 if !matches!(delta.status(), git2::Delta::Added | git2::Delta::Modified) {
                     continue;
                 }
-                let Ok(blob) = repo.find_blob(delta.new_file().id()) else {
+                let Some(parsed) = read(delta.new_file().id()) else {
                     continue;
                 };
-                let Ok(parsed) = serde_json::from_slice::<CheckpointData>(blob.content()) else {
-                    continue;
-                };
-                batch.push(parsed);
+                let (id, at) = key(&parsed);
+                batch.push((id, at, parsed));
             }
-            batch.sort_by(|a, b| b.written_at_ms().cmp(&a.written_at_ms()));
+            batch.sort_by(|a, b| b.1.cmp(&a.1));
 
             let before = out.len();
-            for cp in batch {
+            for (id, _, cp) in batch {
                 // A note that is rewritten appears again further back; the
                 // first time we meet it is the newest version of it.
-                if seen.insert(cp.id.clone()) {
+                if seen.insert(id) {
                     out.push(cp);
                     if out.len() >= limit {
                         return out;
@@ -609,15 +813,204 @@ impl CheckpointStore {
         out
     }
 
+    /// The largest checkpoint note a graph-reading command will inflate.
+    ///
+    /// A checkpoint is only as large as the tree it captured. A run that swept a
+    /// whole monorepo (node_modules-sized JSON trees and all) writes a note of
+    /// hundreds of megabytes, and reading it costs the blob, then the parsed
+    /// nodes, then whatever the caller builds over them — 2 GB and minutes of
+    /// CPU for `aura change-note` on a 13-file commit. 64 MiB of JSON parses in
+    /// well under a second and stays a few hundred megabytes resident.
+    pub const GRAPH_NOTE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// The newest checkpoint, read only if its note fits in `max_bytes`.
+    ///
+    /// Same ordering as [`Self::latest_checkpoint`] — newest *write* first —
+    /// but the note's size is read from the object header before the blob is
+    /// inflated, so an oversized note costs a header lookup instead of its
+    /// whole body. When the newest write holds a note over the cap the answer
+    /// is [`CappedCheckpoint::TooLarge`], not an older checkpoint: an older,
+    /// smaller one describes a different tree, and handing it back as "the
+    /// graph" would be wrong rather than partial.
+    ///
+    /// Unlike `latest_checkpoint` there is no full-scan fallback — the full
+    /// scan reads every note, which is the cost this exists to avoid. A notes
+    /// ref the write log cannot read answers [`CappedCheckpoint::Missing`].
+    pub fn latest_checkpoint_capped(repo: &Repository, max_bytes: u64) -> CappedCheckpoint {
+        let Some(mut commit) = repo
+            .find_reference(Self::NOTES_REF)
+            .ok()
+            .and_then(|r| r.peel_to_commit().ok())
+        else {
+            return CappedCheckpoint::Missing;
+        };
+
+        let mut barren = 0usize;
+        loop {
+            let Ok(tree) = commit.tree() else { break };
+            let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+            let Ok(diff) = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None) else {
+                break;
+            };
+
+            let mut fitting: Vec<CheckpointData> = Vec::new();
+            let mut oversized: Option<u64> = None;
+            for delta in diff.deltas() {
+                if !matches!(delta.status(), git2::Delta::Added | git2::Delta::Modified) {
+                    continue;
+                }
+                // Opening reads a manifest (it is small) but never inflates a
+                // large legacy note; either way the size of every node is
+                // known before any of them is read.
+                let Ok(point) = SavePoint::open(repo, delta.new_file().id()) else {
+                    continue;
+                };
+                let size = point.full_bytes();
+                if size > max_bytes {
+                    oversized = Some(oversized.map_or(size, |b| b.max(size)));
+                    continue;
+                }
+                let Ok(parsed) = point.load(&Budget::unlimited()) else {
+                    continue;
+                };
+                fitting.push(parsed);
+            }
+
+            // Order inside one commit can't be known for a note we refused to
+            // read, so an oversized note anywhere in the newest productive
+            // commit makes the newest checkpoint unreadable.
+            if let Some(bytes) = oversized {
+                return CappedCheckpoint::TooLarge { bytes };
+            }
+            if let Some(newest) = fitting.into_iter().max_by_key(|c| c.written_at_ms()) {
+                return CappedCheckpoint::Loaded(newest);
+            }
+
+            barren += 1;
+            if barren >= Self::WRITE_LOG_LOOKBACK {
+                break;
+            }
+            match commit.parent(0) {
+                Ok(parent) => commit = parent,
+                Err(_) => break,
+            }
+        }
+        CappedCheckpoint::Missing
+    }
+
+    /// The newest written save point, opened but not read.
+    ///
+    /// The same note [`Self::latest_checkpoint`] would load, found the same
+    /// way, but nothing past the manifest is read: its header, its file list
+    /// and any one file's nodes are each a cheap read from here. A legacy
+    /// note is opened as one too, and read whole only when its nodes are
+    /// asked for. When the write log yields nothing, every note's header is
+    /// read to find the newest — the full scan's answer, one note in memory
+    /// at a time. `None` when there is no note this build can open.
+    pub fn latest_save_point(repo: &Repository) -> Option<SavePoint<'_>> {
+        if let Some(found) = Self::newest_in_write_log(repo) {
+            return Some(found);
+        }
+        let mut newest: Option<(u64, SavePoint<'_>)> = None;
+        for (blob, _) in repo.notes(Some(Self::NOTES_REF)).ok()?.flatten() {
+            let Ok(point) = SavePoint::open(repo, blob) else { continue };
+            let Ok(header) = point.header() else { continue };
+            let at = header.written_at_ms();
+            if newest.as_ref().map_or(true, |(best, _)| at > *best) {
+                newest = Some((at, point));
+            }
+        }
+        newest.map(|(_, point)| point)
+    }
+
+    /// Up to `limit` nodes of one file in the newest save point, in the order
+    /// they were saved. `file` is a path as a person or tool gives it —
+    /// absolute, `./`-led or repo-relative. Reads that file's piece only;
+    /// a legacy note is filtered as it streams, within the graph read limit.
+    pub fn latest_file_nodes(repo: &Repository, file: &str, limit: usize) -> Vec<AstNode> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let rel = match (Path::new(file).is_absolute(), repo.workdir()) {
+            (true, Some(top)) => {
+                let under = |f: &Path, t: &Path| f.strip_prefix(t).ok().map(|r| r.to_string_lossy().into_owned());
+                // A temp or home folder reached through a symlink names the
+                // same file two ways; compare the resolved paths too.
+                let resolved = || under(&fs::canonicalize(file).ok()?, &fs::canonicalize(top).ok()?);
+                match under(Path::new(file), top).or_else(resolved) {
+                    Some(rel) => rel,
+                    None => return Vec::new(),
+                }
+            }
+            _ => file.trim_start_matches("./").to_string(),
+        }
+        .replace('\\', "/");
+        let Some(point) = Self::latest_save_point(repo) else { return Vec::new() };
+        let budget = Budget::new(savepoint::Limits {
+            max_piece_bytes: Self::GRAPH_NOTE_MAX_BYTES,
+            max_bytes: Self::GRAPH_NOTE_MAX_BYTES,
+            deadline: None,
+            skip_oversized: true,
+        });
+        let mut nodes: Vec<AstNode> = Vec::new();
+        let _ = point.nodes_in::<AstNode>(&budget, &[rel.as_str()], &mut |node| {
+            nodes.push(node);
+            if nodes.len() >= limit {
+                crate::checkpoint_stream::NodeFlow::Done
+            } else {
+                crate::checkpoint_stream::NodeFlow::More
+            }
+        });
+        nodes
+    }
+
+    fn newest_in_write_log(repo: &Repository) -> Option<SavePoint<'_>> {
+        let mut commit = repo.find_reference(Self::NOTES_REF).ok()?.peel_to_commit().ok()?;
+        let mut barren = 0usize;
+        loop {
+            let tree = commit.tree().ok()?;
+            let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+            let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None).ok()?;
+            let mut newest: Option<(u64, SavePoint<'_>)> = None;
+            for delta in diff.deltas() {
+                if !matches!(delta.status(), git2::Delta::Added | git2::Delta::Modified) {
+                    continue;
+                }
+                let Ok(point) = SavePoint::open(repo, delta.new_file().id()) else { continue };
+                let Ok(header) = point.header() else { continue };
+                let at = header.written_at_ms();
+                if newest.as_ref().map_or(true, |(best, _)| at > *best) {
+                    newest = Some((at, point));
+                }
+            }
+            if let Some((_, point)) = newest {
+                return Some(point);
+            }
+            barren += 1;
+            if barren >= Self::WRITE_LOG_LOOKBACK {
+                return None;
+            }
+            commit = commit.parent(0).ok()?;
+        }
+    }
+
+    #[cfg(test)]
     /// The snapshot taken on **this exact commit**, or `None`. Deliberately does
     /// not look at neighbours: a caller that needs to say "this commit was
     /// checked" must not be handed the commit next door's evidence. The
     /// resolving lookup below is the other, explicitly-borrowing question.
     pub fn checkpoint_for_commit(repo: &Repository, rev: &str) -> Option<CheckpointData> {
-        let oid = repo.revparse_single(rev).ok()?.peel_to_commit().ok()?.id();
-        Self::note_checkpoint(repo, oid)
+        Self::save_point_at(repo, rev)?.load(&Budget::unlimited()).ok()
     }
 
+    /// [`Self::checkpoint_for_commit`] opened but not read: the save point on
+    /// this exact commit, when its header reads.
+    pub fn save_point_at<'r>(repo: &'r Repository, rev: &str) -> Option<SavePoint<'r>> {
+        let oid = repo.revparse_single(rev).ok()?.peel_to_commit().ok()?.id();
+        Self::save_point_on(repo, oid).filter(|p| p.header().is_ok())
+    }
+
+    #[cfg(test)]
     /// Retrieve the checkpoint that best represents the code **at a given commit** —
     /// so a goal can be proven against the snapshot that session actually produced,
     /// not whatever branch happens to be checked out. Resolution order:
@@ -636,6 +1029,12 @@ impl CheckpointStore {
     /// full-tree AST still contains everything this commit introduced, so proving
     /// against it yields the honest verdict for the session's own code.
     pub fn get_checkpoint_for_commit(repo: &Repository, commit_ish: &str) -> Option<CheckpointData> {
+        Self::save_point_for_commit(repo, commit_ish)?.load(&Budget::unlimited()).ok()
+    }
+
+    /// [`Self::get_checkpoint_for_commit`] opened but not read — the same
+    /// resolution, so a reader can take only the nodes it needs.
+    pub fn save_point_for_commit<'r>(repo: &'r Repository, commit_ish: &str) -> Option<SavePoint<'r>> {
         let target = repo
             .revparse_single(commit_ish)
             .ok()?
@@ -644,65 +1043,73 @@ impl CheckpointStore {
             .id();
 
         // 1. Direct hit — a note on this exact commit.
-        if let Some(cp) = Self::checkpoint_for_commit(repo, commit_ish) {
-            return Some(cp);
+        if let Some(point) = Self::save_point_at(repo, commit_ish) {
+            return Some(point);
         }
 
+        // Which commits carry a note is a listing of the notes tree; no note
+        // is read until the nearest one is chosen. A note that cannot be read
+        // gives way to the next nearest, as when only readable notes counted.
         let bearing = Self::checkpoint_bearing_commits(repo);
+        let readable = |blob: git2::Oid| SavePoint::open(repo, blob).ok().filter(|p| p.header().is_ok());
 
         // 2. Nearest DESCENDANT with a note (fewest commits ahead of target).
-        let mut best_desc: Option<(usize, CheckpointData)> = None;
-        for (oid, cp) in &bearing {
+        let mut descendants: Vec<(usize, git2::Oid)> = Vec::new();
+        for (oid, blob) in &bearing {
             if *oid == target {
-                return Some(cp.clone());
+                if let Some(point) = readable(*blob) {
+                    return Some(point);
+                }
+                continue;
             }
             if repo.graph_descendant_of(*oid, target).unwrap_or(false) {
                 let ahead = repo
                     .graph_ahead_behind(*oid, target)
                     .map(|(a, _)| a)
                     .unwrap_or(usize::MAX);
-                if best_desc.as_ref().map_or(true, |(b, _)| ahead < *b) {
-                    best_desc = Some((ahead, cp.clone()));
-                }
+                descendants.push((ahead, *blob));
             }
         }
-        if let Some((_, cp)) = best_desc {
-            return Some(cp);
+        descendants.sort_by_key(|(ahead, _)| *ahead);
+        if let Some(point) = descendants.iter().find_map(|(_, blob)| readable(*blob)) {
+            return Some(point);
         }
 
         // 3. Nearest ANCESTOR with a note (fewest commits behind target).
-        let mut best_anc: Option<(usize, CheckpointData)> = None;
-        for (oid, cp) in &bearing {
+        let mut ancestors: Vec<(usize, git2::Oid)> = Vec::new();
+        for (oid, blob) in &bearing {
             if repo.graph_descendant_of(target, *oid).unwrap_or(false) {
                 let behind = repo
                     .graph_ahead_behind(target, *oid)
                     .map(|(a, _)| a)
                     .unwrap_or(usize::MAX);
-                if best_anc.as_ref().map_or(true, |(b, _)| behind < *b) {
-                    best_anc = Some((behind, cp.clone()));
-                }
+                ancestors.push((behind, *blob));
             }
         }
-        best_anc.map(|(_, cp)| cp)
+        ancestors.sort_by_key(|(behind, _)| *behind);
+        ancestors.iter().find_map(|(_, blob)| readable(*blob))
     }
 
-    /// Decode the checkpoint note attached to a single commit, if any.
-    fn note_checkpoint(repo: &Repository, commit: git2::Oid) -> Option<CheckpointData> {
+    /// The save point attached to one commit, opened but not read.
+    pub fn save_point_on(repo: &Repository, commit: git2::Oid) -> Option<SavePoint<'_>> {
         let note = repo.find_note(Some(Self::NOTES_REF), commit).ok()?;
-        let msg = note.message()?;
-        serde_json::from_str::<CheckpointData>(msg).ok()
+        SavePoint::open(repo, note.id()).ok()
     }
 
-    /// Every commit that carries an Aura checkpoint note, paired with its decoded
-    /// checkpoint. Walks `refs/notes/aura`; each entry is (annotated_commit, data).
-    fn checkpoint_bearing_commits(repo: &Repository) -> Vec<(git2::Oid, CheckpointData)> {
+    /// Id, agent, intent, time and node count of the note on one commit,
+    /// without its nodes. A legacy note is streamed for them, never parsed
+    /// into a tree of values.
+    pub fn header_on(repo: &Repository, commit: git2::Oid) -> Option<crate::checkpoint_stream::CheckpointHeader> {
+        Self::save_point_on(repo, commit)?.header().ok()
+    }
+
+    /// Every commit that carries an Aura checkpoint note, with the note's
+    /// blob. A listing of the notes tree: nothing is read.
+    fn checkpoint_bearing_commits(repo: &Repository) -> Vec<(git2::Oid, git2::Oid)> {
         let mut out = Vec::new();
         if let Ok(notes) = repo.notes(Some(Self::NOTES_REF)) {
-            for entry in notes.flatten() {
-                // entry = (note_blob_oid, annotated_commit_oid)
-                if let Some(cp) = Self::note_checkpoint(repo, entry.1) {
-                    out.push((entry.1, cp));
-                }
+            for (blob, annotated) in notes.flatten() {
+                out.push((annotated, blob));
             }
         }
         out
@@ -710,36 +1117,38 @@ impl CheckpointStore {
 
     /// Semantic Compaction: prune old git notes, keeping the last N checkpoints.
     /// Shadow branch is unaffected (it's the permanent archive).
+    ///
+    /// Which checkpoints are newest is decided from headers alone, one note
+    /// at a time, so compaction never holds the store in memory. Removing a
+    /// note removes its entry only: the notes ref's history, and every save
+    /// point's pieces with it, stays.
     pub fn compact_history(repo: &Repository, keep: usize) -> Result<usize, Box<dyn std::error::Error>> {
-        let mut checkpoints = Self::get_all_checkpoints(repo)?;
-        if checkpoints.len() <= keep {
+        if repo.find_reference(Self::NOTES_REF).is_err() {
             return Ok(0);
         }
 
-        // Sort newest first (already sorted), remove old ones from notes
-        let to_remove = checkpoints.split_off(keep);
-        let mut pruned = 0;
-
-        // Walk all commits and remove notes for old checkpoints
-        let notes_ref = match repo.find_reference(Self::NOTES_REF) {
-            Ok(r) => r,
-            Err(_) => return Ok(0),
-        };
+        let mut dated: Vec<(u64, git2::Oid)> = Vec::new();
+        for (annotated, blob) in Self::checkpoint_bearing_commits(repo) {
+            let Ok(point) = SavePoint::open(repo, blob) else { continue };
+            let Ok(header) = point.header() else { continue };
+            dated.push((header.written_at_ms(), annotated));
+        }
+        if dated.len() <= keep {
+            return Ok(0);
+        }
+        // Newest first; everything past the first `keep` goes.
+        dated.sort_by(|a, b| b.0.cmp(&a.0));
+        let to_remove: std::collections::HashSet<git2::Oid> =
+            dated.split_off(keep).into_iter().map(|(_, annotated)| annotated).collect();
         let sig = Signature::now("Aura Agent", "ai@aura.vcs")?;
 
+        let mut pruned = 0;
         let mut revwalk = repo.revwalk()?;
         revwalk.push_head()?;
-
         for oid in revwalk.take(200) {
             let oid = match oid { Ok(o) => o, Err(_) => continue };
-            if let Ok(note) = repo.find_note(Some(Self::NOTES_REF), oid) {
-                let note_text = note.message().unwrap_or("");
-                // Check if this note belongs to a checkpoint we want to remove
-                let should_remove = to_remove.iter().any(|cp| note_text.contains(&cp.id));
-                if should_remove {
-                    let _ = repo.note_delete(oid, Some(Self::NOTES_REF), &sig, &sig);
-                    pruned += 1;
-                }
+            if to_remove.contains(&oid) && repo.note_delete(oid, Some(Self::NOTES_REF), &sig, &sig).is_ok() {
+                pruned += 1;
             }
         }
 
@@ -765,12 +1174,42 @@ impl CheckpointStore {
     ///       checkpoint.json      — full checkpoint data
     ///       session.json         — session metadata
     ///       transcript.jsonl     — conversation transcript
-    pub fn condense_to_shadow(repo: &Repository, data: &CheckpointData, session_json: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(test)]
+    pub fn condense_to_shadow(repo: &Repository, data: &CheckpointData) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        let mut writer = repo.blob_writer(None)?;
+        {
+            let mut out = io::BufWriter::with_capacity(256 * 1024, &mut writer);
+            serde_json::to_writer(&mut out, data)?;
+            out.flush()?;
+        }
+        let blob = writer.commit()?;
+        let header = crate::checkpoint_stream::CheckpointHeader {
+            id: data.id.clone(),
+            agent_id: data.agent_id.clone(),
+            intent: data.intent.clone(),
+            timestamp: data.timestamp,
+            node_count: data.ast_nodes.len(),
+        };
+        Self::condense_blob_to_shadow(repo, &header, blob)
+    }
+
+    /// [`Self::condense_to_shadow`] for a checkpoint already in the object
+    /// store — the persist path hands over the very blob it attached as the
+    /// note, so the shadow copy is the same object rather than a second
+    /// serialization of the same data.
+    pub fn condense_blob_to_shadow(
+        repo: &Repository,
+        data: &crate::checkpoint_stream::CheckpointHeader,
+        blob_oid: git2::Oid,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let sig = Signature::now("Aura Agent", "ai@aura.vcs")?;
 
         // Shard by checkpoint ID: first 2 chars / rest (256 shards)
-        let shard = &data.id[..2];
-        let rest = &data.id[2..];
+        let (shard, rest) = match (data.id.get(..2), data.id.get(2..)) {
+            (Some(shard), Some(rest)) if !rest.is_empty() => (shard, rest),
+            _ => return Err(format!("checkpoint id {:?} is too short to shard", data.id).into()),
+        };
 
         // Get existing shadow tree or start empty
         let parent = repo.find_reference(&format!("refs/heads/{}", Self::SHADOW_BRANCH))
@@ -809,41 +1248,16 @@ impl CheckpointStore {
         // Build session subfolder: <session_num>/<files>
         let mut sess_tb = repo.treebuilder(None)?;
 
-        let checkpoint_blob = serde_json::to_string_pretty(data)?;
-        let blob_oid = repo.blob(checkpoint_blob.as_bytes())?;
         sess_tb.insert("checkpoint.json", blob_oid, 0o100644)?;
-
-        if let Some(sess) = session_json {
-            let sess_blob = repo.blob(sess.as_bytes())?;
-            sess_tb.insert("session.json", sess_blob, 0o100644)?;
+        // A save point's nodes are in its pieces, not its manifest; filing
+        // their tree beside it keeps the archived copy whole on its own.
+        if let Some(pieces) = SavePoint::open(repo, blob_oid).ok().and_then(|p| p.pieces_tree()) {
+            sess_tb.insert("pieces", pieces, 0o040000)?;
         }
 
-        // Find and attach transcript from any matching session
-        let _ = fs::create_dir_all(".aura/transcripts");
-        if let Ok(entries) = fs::read_dir(".aura/transcripts") {
-            // Get the most recent transcript file
-            let mut latest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-            for entry in entries.flatten() {
-                if entry.path().extension().map(|e| e == "jsonl").unwrap_or(false) {
-                    if let Ok(meta) = entry.metadata() {
-                        if let Ok(modified) = meta.modified() {
-                            if latest.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
-                                latest = Some((modified, entry.path()));
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some((_, path)) = latest {
-                if let Ok(transcript) = fs::read_to_string(&path) {
-                    if !transcript.is_empty() {
-                        let t_blob = repo.blob(transcript.as_bytes())?;
-                        sess_tb.insert("transcript.jsonl", t_blob, 0o100644)?;
-                    }
-                }
-            }
-        }
-
+        // Nothing else is filed. This branch is a branch like any other and
+        // can be pushed, so it never gets the transcript or the session file:
+        // both hold what the person typed and stay under `.aura` on this disk.
         let sess_tree_oid = sess_tb.write()?;
 
         // Build the checkpoint subtree with existing sessions + new one
@@ -861,7 +1275,7 @@ impl CheckpointStore {
             "agent_id": data.agent_id,
             "session_count": session_num + 1,
             "latest_timestamp": data.timestamp,
-            "ast_node_count": data.ast_nodes.len(),
+            "ast_node_count": data.node_count,
         });
         let meta_blob = repo.blob(metadata.to_string().as_bytes())?;
         cp_tb.insert("metadata.json", meta_blob, 0o100644)?;
@@ -982,6 +1396,7 @@ impl CheckpointStore {
         Ok(count)
     }
 
+    #[cfg(test)]
     /// Retrieve checkpoints from the shadow branch (survives rebase)
     pub fn get_shadow_checkpoints(repo: &Repository) -> Result<Vec<CheckpointData>, Box<dyn std::error::Error>> {
         let mut checkpoints = Vec::new();
@@ -1005,13 +1420,8 @@ impl CheckpointStore {
                 // rather than under a numbered folder. Walking straight past
                 // it made an archived checkpoint unreadable for good.
                 if let Some(legacy) = cp_tree.get_name("checkpoint.json") {
-                    let obj = legacy.to_object(repo)?;
-                    if let Some(blob) = obj.as_blob() {
-                        if let Ok(json) = std::str::from_utf8(blob.content()) {
-                            if let Ok(data) = serde_json::from_str::<CheckpointData>(json) {
-                                checkpoints.push(data);
-                            }
-                        }
+                    if let Some(data) = read_note(repo, legacy.id()) {
+                        checkpoints.push(data);
                     }
                     continue;
                 }
@@ -1020,13 +1430,8 @@ impl CheckpointStore {
                     if sess_entry.kind() != Some(git2::ObjectType::Tree) { continue; }
                     if let Ok(sess_tree) = repo.find_tree(sess_entry.id()) {
                         if let Some(blob_entry) = sess_tree.get_name("checkpoint.json") {
-                            let obj = blob_entry.to_object(repo)?;
-                            if let Some(blob) = obj.as_blob() {
-                                if let Ok(json) = std::str::from_utf8(blob.content()) {
-                                    if let Ok(data) = serde_json::from_str::<CheckpointData>(json) {
-                                        checkpoints.push(data);
-                                    }
-                                }
+                            if let Some(data) = read_note(repo, blob_entry.id()) {
+                                checkpoints.push(data);
                             }
                         }
                     }
@@ -1043,17 +1448,13 @@ impl CheckpointStore {
     }
 }
 
+#[cfg(test)]
 fn walk_notes_tree(repo: &Repository, tree: &git2::Tree, checkpoints: &mut Vec<CheckpointData>) -> Result<(), Box<dyn std::error::Error>> {
     for entry in tree.iter() {
         match entry.kind() {
             Some(git2::ObjectType::Blob) => {
-                let obj = entry.to_object(repo)?;
-                if let Some(blob) = obj.as_blob() {
-                    if let Ok(json) = std::str::from_utf8(blob.content()) {
-                        if let Ok(data) = serde_json::from_str::<CheckpointData>(json) {
-                            checkpoints.push(data);
-                        }
-                    }
+                if let Some(data) = read_note(repo, entry.id()) {
+                    checkpoints.push(data);
                 }
             }
             Some(git2::ObjectType::Tree) => {
@@ -1194,6 +1595,56 @@ mod tests {
         let repo = Repository::init(dir.path()).unwrap();
 
         assert!(CheckpointStore::latest_checkpoint(&repo).unwrap().is_none());
+    }
+
+    #[test]
+    fn capped_read_loads_the_newest_write_when_it_fits() {
+        let (_dir, repo, commits) = repo_with_three_commits();
+        let base = now_ms();
+        write_checkpoint(&repo, commits[2], "older", base);
+        write_checkpoint(&repo, commits[0], "newest", base + 5_000);
+
+        let got = CheckpointStore::latest_checkpoint_capped(
+            &repo,
+            CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+        );
+        match got {
+            CappedCheckpoint::Loaded(cp) => assert_eq!(cp.id, "newest"),
+            other => panic!("expected the newest checkpoint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capped_read_refuses_an_oversized_note_without_falling_back_to_an_older_one() {
+        // The older checkpoint would fit; the newest would not. Handing back the
+        // older one as "the graph" would describe a different tree.
+        let (_dir, repo, commits) = repo_with_three_commits();
+        let base = now_ms();
+        write_checkpoint(&repo, commits[1], "small-and-old", base);
+        let mut big = checkpoint("big-and-new", base + 5_000);
+        big.intent = "x".repeat(4_096);
+        let commit = repo.find_commit(commits[2]).unwrap();
+        CheckpointStore::add_note(&repo, &commit, &big).unwrap();
+
+        match CheckpointStore::latest_checkpoint_capped(&repo, 1_024) {
+            CappedCheckpoint::TooLarge { bytes } => assert!(bytes > 4_096, "bytes = {bytes}"),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        // The uncapped reader still sees the same newest write.
+        assert_eq!(
+            CheckpointStore::latest_checkpoint(&repo).unwrap().unwrap().id,
+            "big-and-new",
+        );
+    }
+
+    #[test]
+    fn capped_read_is_missing_without_notes_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        assert!(matches!(
+            CheckpointStore::latest_checkpoint_capped(&repo, CheckpointStore::GRAPH_NOTE_MAX_BYTES),
+            CappedCheckpoint::Missing
+        ));
     }
 
     #[test]
@@ -1340,7 +1791,7 @@ mod tests {
         let base = now_ms();
         for i in 0..3u64 {
             let data = checkpoint(&format!("ab{i}cdef01"), base + i * 1000);
-            CheckpointStore::condense_to_shadow(&repo, &data, None).unwrap();
+            CheckpointStore::condense_to_shadow(&repo, &data).unwrap();
         }
 
         let loaded = CheckpointStore::get_shadow_checkpoints(&repo).unwrap();
@@ -1360,7 +1811,7 @@ mod tests {
         // archive was neither counted nor readable.
         let (_dir, repo, _commits) = repo_with_three_commits();
         let data = checkpoint("ab1cdef01", now_ms());
-        CheckpointStore::condense_to_shadow(&repo, &data, None).unwrap();
+        CheckpointStore::condense_to_shadow(&repo, &data).unwrap();
         plant_flat_shadow_entry(&repo, "cd", "2cdef01", &checkpoint("cd2cdef01", now_ms() + 1));
 
         assert_eq!(
@@ -1393,7 +1844,7 @@ mod tests {
         // here, which is only possible because nothing was deserialized.
         let (_dir, repo, _commits) = repo_with_three_commits();
         let data = checkpoint("ab1cdef01", now_ms());
-        CheckpointStore::condense_to_shadow(&repo, &data, None).unwrap();
+        CheckpointStore::condense_to_shadow(&repo, &data).unwrap();
         plant_unparseable_shadow_entry(&repo, "cd", "2cdef01");
 
         assert_eq!(

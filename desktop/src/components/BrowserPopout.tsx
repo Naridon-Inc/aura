@@ -15,6 +15,7 @@ import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ArrowLeft, ArrowRight, RotateCw } from "lucide-react";
 import { AsciiSpinner } from "./ui/ascii-spinner";
+import { pollWhileShown } from "../lib/appActivity";
 
 import {
   browserBack,
@@ -84,11 +85,12 @@ export function BrowserPopout({ tabId, initialUrl }: { tabId: string; initialUrl
     if (el) ro.observe(el);
     const onResize = () => reconcile();
     window.addEventListener("resize", onResize);
-    const iv = window.setInterval(reconcile, 400);
+    // Same pace while the window is shown, none while it is hidden.
+    const stop = pollWhileShown(reconcile, 400, { background: "same" });
     return () => {
       ro.disconnect();
       window.removeEventListener("resize", onResize);
-      window.clearInterval(iv);
+      stop();
       // The window owns the webview now — close it on teardown so it doesn't
       // outlive the popout (best-effort; a hard OS close destroys it anyway).
       void browserClose(tabId).catch(() => {});

@@ -638,6 +638,15 @@ fn run_parallel(
                     // is non-fatal: the agent still runs and the gate decides
                     // honestly. Same spec, same plan, same order the human's
                     // `aura work` gets — a crew worktree is not a lesser place.
+                    // The repository's existing build and package folders
+                    // arrive first (shared, not copied byte for byte), so the
+                    // warm-up and the agent's first build reuse them. Each
+                    // worktree gets its own copy — never a target two trees
+                    // build into.
+                    let warmed = aura_env::warm(&root_for_worker, &wt.path);
+                    if let (Some(line), false) = (warmed.line(), opts_for_worker.json) {
+                        eprintln!("  {} {} {}", "·".dimmed(), claimed.short_id().yellow(), line.dimmed());
+                    }
                     if warms {
                         let outcome = crate::worktree_scripts::bring_to_spec(
                             &root_for_worker,

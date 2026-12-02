@@ -24,6 +24,7 @@ import { decidePrompt } from "../../../lib/permissionStore";
 import { getChannelMeta } from "../../../lib/agentStreamStore";
 import { PermissionRequest, type PermissionChoice } from "../../ui/chat-decisions";
 import { ParkedLine, ParkedQueue, ParkedShell } from "./dock";
+import { cardFacts } from "./cardFacts";
 import { describeToolCall, type ToolKind } from "./toolCall";
 import { titleCaseName } from "@shared/textCase";
 
@@ -43,16 +44,6 @@ const CAUTION: Record<ToolKind, "warn" | undefined> = {
   other: undefined,
 };
 
-/** "Claude · New Git" — only worth rendering when we know both halves. */
-function subjectLine(channel: string): string | null {
-  const { agentId, repoRoot } = getChannelMeta(channel);
-  if (!agentId) return null;
-  const agent = titleCaseName(agentId);
-  if (!repoRoot) return agent;
-  const project = repoRoot.split("/").filter(Boolean).pop();
-  return project ? `${agent} · ${project}` : agent;
-}
-
 export function PermissionCard({
   prompt,
   pending,
@@ -62,7 +53,13 @@ export function PermissionCard({
   pending: number;
 }) {
   const facet = describeToolCall(prompt.tool_name, prompt.input);
-  const subject = subjectLine(prompt.channel);
+  const { agentId, repoRoot } = getChannelMeta(prompt.channel);
+  const { subject, body, canRemember } = cardFacts(
+    prompt,
+    facet,
+    agentId ? titleCaseName(agentId) : null,
+    repoRoot,
+  );
 
   const [busy, setBusy] = useState(false);
 
@@ -70,12 +67,13 @@ export function PermissionCard({
     async (decision: Decision) => {
       if (busy) return;
       setBusy(true);
-      // `decidePrompt` drops the prompt from the store optimistically —
-      // which unmounts this card — and swallows a failed round-trip. So
-      // there is no error branch to hold the card open for: the only way
-      // it resolves nothing is a slot that already vanished, meaning the
-      // agent stopped waiting anyway.
-      await decidePrompt(prompt.prompt_id, decision);
+      try {
+        // Success drops the prompt from the store, which unmounts this card.
+        await decidePrompt(prompt.prompt_id, decision);
+      } catch (err) {
+        console.warn("[permission] answer was not delivered", err);
+        setBusy(false);
+      }
     },
     [busy, prompt.prompt_id],
   );
@@ -93,12 +91,13 @@ export function PermissionCard({
 
   const choices: PermissionChoice[] = [
     { id: "allow", label: busy ? "Sending…" : "Allow once", primary: true },
-    // Absent for a capability prompt. That question is about one specific
+    // Absent when Aura asked despite an earlier yes, which another yes
+    // wouldn't change. Also absent for a capability prompt. That question is about one specific
     // act — this symbol, this teammate's file, this piece of work — and
     // Aura's gate deliberately refuses to remember the answer, so offering
     // it would promise something that doesn't happen. A standing yes lives
     // in the project's `[authority]` rules instead, where it lands in a diff.
-    ...(facet.alwaysAllowable === false
+    ...(!canRemember
       ? []
       : [
           {
@@ -117,7 +116,7 @@ export function PermissionCard({
       <PermissionRequest
         title={facet.title}
         agent={<ParkedLine lead={subject} since={prompt.ts} />}
-        description={facet.body}
+        description={body}
         // The verbatim half. The sentence above is a summary and could be
         // wrong about intent; this is the actual thing being agreed to, so
         // it is never trimmed or prettified beyond wrapping.

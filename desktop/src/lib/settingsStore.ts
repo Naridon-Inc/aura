@@ -53,7 +53,6 @@ const LS = {
   hudOpacity: "aura.hud.opacity",
   hudSidebarWidth: "aura.hud.sidebarWidth",
   hudSidebarHeight: "aura.hud.sidebarHeight",
-  hudPet: "aura.hud.pet",
   // Read synchronously by `resolveWorkspaceLanding` on the launch path, which
   // runs off a window event and cannot await the TOML load, so this one has to
   // stay mirrored as the boot cache rather than living only in the document.
@@ -78,7 +77,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
     opacity: 1,
     sidebar_width: 320,
     sidebar_height: 520,
-    pet: true,
   },
   // A new copy opens into the code and nothing else. The app used to always
   // start an Aura chat here; that is one good answer out of several, so it
@@ -188,7 +186,6 @@ function readFromLocalStorage(): AppSettings {
       opacity: lsNum(LS.hudOpacity, d.hud.opacity),
       sidebar_width: lsNum(LS.hudSidebarWidth, d.hud.sidebar_width),
       sidebar_height: lsNum(LS.hudSidebarHeight, d.hud.sidebar_height),
-      pet: lsBool(LS.hudPet, d.hud.pet),
     },
     workspace: {
       open_in: lsGet(LS.workspaceOpenIn) || d.workspace.open_in,
@@ -222,7 +219,6 @@ function mirrorToLocalStorage(s: AppSettings) {
   lsSet(LS.hudOpacity, String(s.hud.opacity));
   lsSet(LS.hudSidebarWidth, String(s.hud.sidebar_width));
   lsSet(LS.hudSidebarHeight, String(s.hud.sidebar_height));
-  lsSet(LS.hudPet, String(s.hud.pet));
   lsSet(LS.workspaceOpenIn, s.workspace.open_in);
 }
 
@@ -472,7 +468,6 @@ const HUD_LS_KEY: Record<keyof AppSettings["hud"], string> = {
   opacity: LS.hudOpacity,
   sidebar_width: LS.hudSidebarWidth,
   sidebar_height: LS.hudSidebarHeight,
-  pet: LS.hudPet,
 };
 
 /** Set a HUD presentation pref (mode / opacity / sidebar dims) and apply it
@@ -497,7 +492,6 @@ export function setHudPref<K extends keyof AppSettings["hud"]>(
     opacity: state.hud.opacity,
     sidebarWidth: state.hud.sidebar_width,
     sidebarHeight: state.hud.sidebar_height,
-    pet: state.hud.pet,
   });
 }
 

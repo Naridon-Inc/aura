@@ -58,6 +58,23 @@ repo_relative() {
     fi
 }
 
+# What kind of change a shell command makes, and nothing else from it.
+#
+# The text of an intent row is committed with the repo and can sync to the
+# team, and a command's arguments are where tokens, passwords and commit
+# messages live. So every word printed here is one of the literals below:
+# nothing the agent typed can reach the output. Empty means not worth a row.
+# C locale because the command is cut by bytes, and BSD sed refuses half a
+# character.
+change_kind() {
+    printf '%s\n' "$1" | LC_ALL=C sed -n -E \
+        -e 's/^(rm|mv) .*/\1/p' \
+        -e 's/^(cp) .* .*/\1/p' \
+        -e 's/^(sed -i|npm install|yarn add|bun add).*/\1/p' \
+        -e 's/^(git (commit|reset|push|rebase|merge)).*/\1/p' \
+        | head -n 1
+}
+
 case "$TOOL_NAME" in
     write_file|replace|Edit|MultiEdit|Write|NotebookEdit)
         FILE_PATH=$(echo "$TOOL_INPUT" | jq -r '.file_path // .path // .absolute_path // empty' 2>/dev/null)
@@ -75,9 +92,13 @@ case "$TOOL_NAME" in
         ;;
     run_shell_command|Bash)
         BASH_CMD=$(echo "$TOOL_INPUT" | jq -r '.command // empty' 2>/dev/null | head -c 400)
-        if echo "$BASH_CMD" | grep -qE "^(rm |mv |sed -i|cp .* .*|git (commit|reset|push|rebase|merge)|npm install|yarn add|bun add)"; then
+        KIND=$(change_kind "$BASH_CMD")
+        if [ -n "$KIND" ]; then
             if command -v aura >/dev/null 2>&1; then
-                aura log-intent "Gemini Bash: $BASH_CMD" >/dev/null 2>&1 &
+                # `--tool` is what tells readers a machine wrote this row.
+                set -- log-intent "Gemini Bash: $KIND" --tool "$TOOL_NAME"
+                [ -n "$SESSION" ] && set -- "$@" --session "$SESSION"
+                AURA_AGENT="Gemini" aura "$@" >/dev/null 2>&1 &
             fi
         fi
         ;;

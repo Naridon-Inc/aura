@@ -13,7 +13,7 @@ import {
   getPrListCached,
   subscribePrList,
 } from "../../lib/prsCache";
-import { useDocumentVisibility } from "../../lib/useDocumentVisibility";
+import { periodFor, useAppActivity } from "../../lib/appActivity";
 import type { FleetGit } from "./workspacesOverview";
 import type { WorkspaceCopy } from "./workspacesModel";
 
@@ -30,7 +30,7 @@ export function useFleetGit(copies: WorkspaceCopy[]): {
   git: ReadonlyMap<string, FleetGit>;
   prsByRoot: ReadonlyMap<string, PrSummary[]>;
 } {
-  const visible = useDocumentVisibility();
+  const every = periodFor(useAppActivity(), GIT_REFRESH_MS);
   const pathKey = copies.map((c) => c.path).join("\u0000");
   const rootKey = [...new Set(copies.map((c) => c.root))].join("\u0000");
   const paths = useMemo(() => (pathKey ? pathKey.split("\u0000") : []), [pathKey]);
@@ -45,7 +45,7 @@ export function useFleetGit(copies: WorkspaceCopy[]): {
   );
 
   useEffect(() => {
-    if (!visible || !paths.length) return;
+    if (every === null || !paths.length) return;
     let cancelled = false;
     const readAll = async () => {
       const queue = [...paths];
@@ -81,7 +81,7 @@ export function useFleetGit(copies: WorkspaceCopy[]): {
       await Promise.all(Array.from({ length: GIT_CONCURRENCY }, worker));
     };
     void readAll();
-    const id = window.setInterval(() => void readAll(), GIT_REFRESH_MS);
+    const id = window.setInterval(() => void readAll(), every);
     const onChanged = () => void readAll();
     window.addEventListener("aura:git-changed", onChanged);
     return () => {
@@ -89,7 +89,7 @@ export function useFleetGit(copies: WorkspaceCopy[]): {
       window.clearInterval(id);
       window.removeEventListener("aura:git-changed", onChanged);
     };
-  }, [paths, visible]);
+  }, [paths, every]);
 
   useEffect(() => {
     if (!roots.length) return;

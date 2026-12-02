@@ -104,8 +104,8 @@ pub fn align(stated: &Stated, symbols: &[String], files: &[String]) -> Alignment
 }
 
 /// Whole-word match, so `s` does not match every sentence and `total` does
-/// not match `subtotal`.
-fn mentions(haystack_lower: &str, needle: &str) -> bool {
+/// not match `subtotal`. `haystack_lower` is [`Stated::searchable`].
+pub fn mentions(haystack_lower: &str, needle: &str) -> bool {
     let needle = needle.trim().to_lowercase();
     if needle.is_empty() {
         return false;

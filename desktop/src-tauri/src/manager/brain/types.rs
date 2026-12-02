@@ -97,6 +97,11 @@ pub struct ChatRequest {
     /// `linked_dirs.rs`); every other brain ignores it.
     #[serde(default)]
     pub linked_dirs: Vec<String>,
+
+    /// The conversation whose person can answer a permission card. Set only
+    /// by interactive chat: a planner or a lane has nobody waiting to click.
+    #[serde(skip)]
+    pub permission_session: Option<String>,
 }
 
 /// Build the cacheable request prefix: the system prompt and tool list with

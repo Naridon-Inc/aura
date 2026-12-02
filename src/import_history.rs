@@ -130,16 +130,23 @@ fn save_marks(repo_root: &Path, marks: &BTreeMap<String, Mark>) -> std::io::Resu
     std::fs::rename(&tmp, &path)
 }
 
+/// What an imported prompt's row holds in place of the prompt.
+pub(crate) const IMPORTED_PROMPT_TEXT: &str = "Message found in agent history; no reason was stated";
+
 /// The row one prompt becomes.
 ///
 /// Shaped like a hook-written row so every existing reader works unchanged —
 /// same `agent_id` / `intent` / `timestamp` / `session_id` spine the console
 /// groups its Sessions feed on — with the provenance fields that say this was
 /// read out of a transcript rather than witnessed as it happened.
+///
+/// The row says that a message was sent and never what it said: the log is
+/// committed with the repo and can sync to the team. The words stay in the
+/// agent's own transcript, which `session_id` points at.
 pub fn row_for(session: &Session, prompt: &history::Prompt, developer: Option<(&str, &str)>) -> serde_json::Value {
     let mut row = serde_json::json!({
         "agent_id": session.dialect,
-        "intent": prompt.text,
+        "intent": IMPORTED_PROMPT_TEXT,
         "timestamp": prompt.at,
         "source": "import",
         "kind": "prompt",
@@ -155,6 +162,7 @@ pub fn row_for(session: &Session, prompt: &history::Prompt, developer: Option<(&
             row["developer_handle"] = serde_json::json!(handle);
         }
     }
+    crate::text_policy::stamp(&mut row);
     row
 }
 
@@ -587,7 +595,9 @@ mod tests {
         assert_eq!(row["kind"], "prompt");
         assert_eq!(row["imported_from"], "claude");
         assert_eq!(row["session_id"], "s1");
-        assert_eq!(row["intent"], "make the parser stricter");
+        assert_eq!(row["intent"], IMPORTED_PROMPT_TEXT);
+        assert!(crate::text_policy::may_send(&row));
+        assert!(!row.to_string().contains("make the parser stricter"), "the prompt stays in the transcript");
         assert_eq!(row["timestamp"], 480);
         assert_eq!(row["branch"], "main");
         assert_eq!(row["developer"], "dev@example.com");

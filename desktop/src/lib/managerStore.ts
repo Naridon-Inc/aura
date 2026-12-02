@@ -1,14 +1,18 @@
 // Manager session store — pubsub mirror of backend ManagerSession JSON.
 // Subscribes to `manager:<sid>` Tauri events; on each delta we replace
-// the session in our Map and notify React subscribers. A 2s watchdog
-// per session falls back to `manager_status` polling if no event is
+// the session in our Map and notify React subscribers. A watchdog per
+// session falls back to `manager_status` polling when no event is
 // observed (covers the cold-start case where the Manager tab opens
-// after the loop already emitted its initial PlanReady event).
+// after the loop already emitted its initial PlanReady event). It is a
+// single timer armed for when the next ask is due, not a tick, and it is
+// not armed at all while nothing can change: a finished chat, a hidden
+// window, a load that has given up.
 
 import { useEffect, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { placeForNewWork, readAmbientSid } from "./ambientSession";
 import { api, type ManagerSession, type ManagerSummary } from "./api";
+import { pollWhileShown, windowActivity } from "./appActivity";
 import { fetchManagerList } from "./managerCache";
 import { forgetManagerSessionEverywhere } from "./editorStore";
 import { notify as osNotify } from "./notifications";
@@ -19,13 +23,63 @@ type Listener = (session: ManagerSession | null) => void;
 const sessions = new Map<string, ManagerSession>();
 const listeners = new Map<string, Set<Listener>>();
 const unlistens = new Map<string, UnlistenFn>();
-const watchdogs = new Map<string, ReturnType<typeof setInterval>>();
+const watchdogs = new Map<string, ReturnType<typeof setTimeout>>();
 const lastSeen = new Map<string, number>();
 // Sessions with a `managerStatus` fetch currently in flight. A large session
 // file can take longer than the 2s watchdog tick to load + parse; without this
 // guard each tick stacks another concurrent fetch, the slow loads pile up, and
 // the surface never leaves its "Loading…" state. One poll at a time per sid.
 const polling = new Set<string>();
+
+// The watchdog's last answer per session, as a print of its text, and how
+// many answers in a row came back the same. A session that is waiting on the
+// person (paused, awaiting approval, or a run whose events all arrived) used
+// to be fetched, parsed, stored and re-rendered in full every 2s for as long as
+// it was open, and the page's heap grew under that churn. An answer identical
+// to the last one changes nothing, so it is dropped and the next ask waits
+// longer. The print, not the text: keeping the text kept a second copy of
+// every open transcript alive between asks.
+const fetched = new Map<string, string>();
+const quietPolls = new Map<string, number>();
+const WATCHDOG_MS = 2000;
+const WATCHDOG_MAX_MS = 30_000;
+/** The ceiling for a chat waiting on the person. Nothing in it moves until
+ *  they answer, and their answer arrives as an event; the ask only covers a
+ *  change made somewhere this window hears no event from. */
+const WATCHDOG_IDLE_MAX_MS = 120_000;
+
+/** How long the watchdog waits after the last word from `sid`. Doubles with
+ *  each unchanged answer, up to 30s — 2 min for a chat waiting on the
+ *  person; any event brings it back to 2s. */
+export function watchdogWait(quiet: number, waitingOnPerson = false): number {
+  return Math.min(WATCHDOG_MS * 2 ** quiet, waitingOnPerson ? WATCHDOG_IDLE_MAX_MS : WATCHDOG_MAX_MS);
+}
+
+/** A short stand-in for a snapshot's text: its length and two 32-bit hashes.
+ *  Two answers with the same print are treated as the same answer. */
+export function snapshotPrint(text: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x9747b28c ^ text.length;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x5bd1e995);
+    b ^= b >>> 15;
+  }
+  return `${text.length}:${(a >>> 0).toString(36)}:${(b >>> 0).toString(36)}`;
+}
+
+const finished = (s: ManagerSession | undefined) =>
+  s?.status === "completed" || s?.status === "cancelled";
+const waitingOnPerson = (s: ManagerSession | undefined) =>
+  s?.status === "awaiting_approval" || s?.status === "paused";
+
+// Sessions closed most recently, oldest first. A closed session keeps its
+// last snapshot so reopening its tab paints at once rather than on a spinner,
+// but only the last few: every chat ever opened used to stay in memory, in
+// full, for the life of the window.
+const closed: string[] = [];
+const KEEP_CLOSED = 8;
 
 // Why the snapshot fetch is failing, per session, and how many times running.
 //
@@ -142,10 +196,14 @@ function notify(sid: string) {
 
 async function attachSession(sid: string) {
   if (unlistens.has(sid)) return;
+  watchShown();
   const off = await listen<ManagerSession>(`manager:${sid}`, (e) => {
     sessions.set(sid, e.payload);
     lastSeen.set(sid, Date.now());
+    quietPolls.delete(sid);
     notify(sid);
+    // Heard from it: the next ask is 2s after this, or none if it finished.
+    rearmWatchdog(sid);
   });
   // A turn that couldn't be written to disk surfaces here so the user is
   // actually told. The backend keeps the turn in memory (so nothing is lost
@@ -177,6 +235,7 @@ async function attachSession(sid: string) {
     try {
       const snap = await api.managerStatus(sid);
       sessions.set(sid, snap);
+      fetched.set(sid, snapshotPrint(JSON.stringify(snap)));
       lastSeen.set(sid, Date.now());
       clearLoadFailure(sid);
       notify(sid);
@@ -192,49 +251,114 @@ async function attachSession(sid: string) {
     }
   }
 
-  // Cold-start watchdog — if we haven't seen any event in 2s and the
-  // session is still Running, re-poll. Catches missed deltas without
-  // the cost of permanent polling.
-  const wd = setInterval(async () => {
-    const last = lastSeen.get(sid) ?? 0;
-    if (Date.now() - last < 2000) return;
-    const cached = sessions.get(sid);
-    if (cached && (cached.status === "completed" || cached.status === "cancelled")) return;
-    // Asked enough times. The surface is showing the reason and a Try again.
-    const failed = loadErrors.get(sid);
-    if ((failed?.failures ?? 0) >= GIVE_UP_AFTER) return;
-    // A file that isn't there will not be there in two seconds either.
-    if (failed?.gone) return;
-    // A previous poll is still resolving (a large session can take longer than
-    // the 2s tick to load + parse). Skip this tick rather than stacking another
-    // concurrent fetch — overlapping slow loads are what pinned the surface on
-    // "Loading…" forever.
-    if (polling.has(sid)) return;
-    polling.add(sid);
-    try {
-      const snap = await api.managerStatus(sid);
-      // The watchdog only exists to FILL missed deltas, never to erase. A
-      // snapshot with fewer chat turns than we already hold is stale (e.g. an
-      // in-memory base lagging the live event stream) — keep the richer cached
-      // session so the transcript can't blink out. Still refresh `lastSeen` so
-      // we don't re-poll in a tight loop.
-      const snapLen = snap.chat?.length ?? 0;
-      const curLen = cached?.chat?.length ?? 0;
-      if (cached && snapLen < curLen) {
-        lastSeen.set(sid, Date.now());
-        return;
-      }
-      sessions.set(sid, snap);
+  // Cold-start watchdog — if we haven't heard from the session in a while,
+  // ask. Catches missed deltas without the cost of permanent polling.
+  armWatchdog(sid);
+}
+
+/** When the watchdog should next ask about `sid`, in ms from now, or null
+ *  while it has no reason to ask at all. Each null case is re-armed by what
+ *  ends it: an event, the window being shown, a Try again. */
+function watchdogDelay(sid: string): number | null {
+  // Nobody can see a hidden window. Events keep the store current meanwhile,
+  // and showing it again re-arms, so anything they missed is filled then.
+  if (windowActivity.now() === "hidden") return null;
+  const cached = sessions.get(sid);
+  if (finished(cached)) return null;
+  // Asked enough times. The surface is showing the reason and a Try again.
+  const failed = loadErrors.get(sid);
+  if ((failed?.failures ?? 0) >= GIVE_UP_AFTER) return null;
+  // A file that isn't there will not be there in two seconds either.
+  if (failed?.gone) return null;
+  const wait = watchdogWait(quietPolls.get(sid) ?? 0, waitingOnPerson(cached));
+  return Math.max(0, (lastSeen.get(sid) ?? 0) + wait - Date.now());
+}
+
+/** Arm `sid`'s watchdog unless it is armed already or has nothing to ask.
+ *  `atLeast` spaces out asks that did not move `lastSeen` (a failure, or a
+ *  poll still resolving), which would otherwise be due again at once. */
+function armWatchdog(sid: string, atLeast = 0) {
+  if (watchdogs.has(sid) || !unlistens.has(sid)) return;
+  const delay = watchdogDelay(sid);
+  if (delay === null) return;
+  const timer = setTimeout(() => {
+    watchdogs.delete(sid);
+    void fireWatchdog(sid);
+  }, Math.max(delay, atLeast));
+  watchdogs.set(sid, timer);
+}
+
+function disarmWatchdog(sid: string) {
+  const timer = watchdogs.get(sid);
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  watchdogs.delete(sid);
+}
+
+function rearmWatchdog(sid: string) {
+  disarmWatchdog(sid);
+  armWatchdog(sid);
+}
+
+async function fireWatchdog(sid: string) {
+  const delay = watchdogDelay(sid);
+  if (delay === null) return;
+  // An event came in since this was armed: wait out the rest.
+  if (delay > 0) return armWatchdog(sid);
+  await pollManagerSession(sid);
+  armWatchdog(sid, WATCHDOG_MS);
+}
+
+// Shown again: every open session that stood down for the hidden window asks
+// once it is due, which for a long hide is straight away.
+let activityOff: (() => void) | null = null;
+function watchShown() {
+  activityOff ??= windowActivity.subscribe((activity) => {
+    if (activity === "hidden") return;
+    for (const sid of unlistens.keys()) armWatchdog(sid);
+  });
+}
+
+/** One watchdog ask: fetch `sid`'s snapshot and keep it only if it says
+ *  something new. Exported so the rule is testable without a clock. */
+export async function pollManagerSession(sid: string): Promise<void> {
+  // A previous poll is still resolving (a large session can take longer than
+  // the 2s tick to load + parse). Skip this ask rather than stacking another
+  // concurrent fetch — overlapping slow loads are what pinned the surface on
+  // "Loading…" forever.
+  if (polling.has(sid)) return;
+  const cached = sessions.get(sid);
+  polling.add(sid);
+  try {
+    const snap = await api.managerStatus(sid);
+    const print = snapshotPrint(JSON.stringify(snap));
+    if (fetched.get(sid) === print) {
       lastSeen.set(sid, Date.now());
-      clearLoadFailure(sid);
-      notify(sid);
-    } catch (e) {
-      recordLoadFailure(sid, e);
-    } finally {
-      polling.delete(sid);
+      quietPolls.set(sid, (quietPolls.get(sid) ?? 0) + 1);
+      return;
     }
-  }, 2000);
-  watchdogs.set(sid, wd);
+    fetched.set(sid, print);
+    quietPolls.delete(sid);
+    // The watchdog only exists to FILL missed deltas, never to erase. A
+    // snapshot with fewer chat turns than we already hold is stale (e.g. an
+    // in-memory base lagging the live event stream) — keep the richer cached
+    // session so the transcript can't blink out. Still refresh `lastSeen` so
+    // we don't re-poll in a tight loop.
+    const snapLen = snap.chat?.length ?? 0;
+    const curLen = cached?.chat?.length ?? 0;
+    if (cached && snapLen < curLen) {
+      lastSeen.set(sid, Date.now());
+      return;
+    }
+    sessions.set(sid, snap);
+    lastSeen.set(sid, Date.now());
+    clearLoadFailure(sid);
+    notify(sid);
+  } catch (e) {
+    recordLoadFailure(sid, e);
+  } finally {
+    polling.delete(sid);
+  }
 }
 
 function detachSession(sid: string) {
@@ -243,11 +367,67 @@ function detachSession(sid: string) {
     off();
     unlistens.delete(sid);
   }
-  const wd = watchdogs.get(sid);
-  if (wd) {
-    clearInterval(wd);
-    watchdogs.delete(sid);
+  disarmWatchdog(sid);
+  // Only the watchdog reads these; a reopen starts them again from its own
+  // first snapshot.
+  fetched.delete(sid);
+  quietPolls.delete(sid);
+  lastSeen.delete(sid);
+  rememberClosed(sid);
+}
+
+function rememberClosed(sid: string) {
+  const at = closed.indexOf(sid);
+  if (at >= 0) closed.splice(at, 1);
+  closed.push(sid);
+  while (closed.length > KEEP_CLOSED) {
+    const old = closed.shift();
+    if (old === undefined || listeners.has(old)) continue;
+    sessions.delete(old);
+    if (!errorListeners.has(old)) loadErrors.delete(old);
   }
+}
+
+/** How many sessions the store holds anything for, per map. For tests: a
+ *  closed chat has to let go of everything but its last few snapshots. */
+export function managerStoreSizes(): Record<string, number> {
+  return {
+    sessions: sessions.size,
+    listeners: listeners.size,
+    unlistens: unlistens.size,
+    watchdogs: watchdogs.size,
+    lastSeen: lastSeen.size,
+    fetched: fetched.size,
+    quietPolls: quietPolls.size,
+    loadErrors: loadErrors.size,
+  };
+}
+
+function reopened(sid: string) {
+  const at = closed.indexOf(sid);
+  if (at >= 0) closed.splice(at, 1);
+}
+
+/** Follow `sid`: `fn` hears each new snapshot until the returned stop. The
+ *  first follower attaches the event listener and the watchdog; the last one
+ *  to stop detaches them. What `useManagerSession` is built on. */
+export function watchManagerSession(sid: string, fn: Listener): () => void {
+  let set = listeners.get(sid);
+  if (!set) {
+    set = new Set();
+    listeners.set(sid, set);
+  }
+  const mine = set;
+  mine.add(fn);
+  reopened(sid);
+  void attachSession(sid);
+  return () => {
+    mine.delete(fn);
+    if (mine.size === 0 && listeners.get(sid) === mine) {
+      listeners.delete(sid);
+      detachSession(sid);
+    }
+  };
 }
 
 export function useManagerSession(sid: string | null): ManagerSession | null {
@@ -260,24 +440,13 @@ export function useManagerSession(sid: string | null): ManagerSession | null {
       return;
     }
     let active = true;
-    const fn: Listener = (s) => {
+    const stop = watchManagerSession(sid, (s) => {
       if (active) setSnap(s);
-    };
-    let set = listeners.get(sid);
-    if (!set) {
-      set = new Set();
-      listeners.set(sid, set);
-    }
-    set.add(fn);
+    });
     setSnap(sessions.get(sid) ?? null);
-    void attachSession(sid);
     return () => {
       active = false;
-      set?.delete(fn);
-      if (set && set.size === 0) {
-        listeners.delete(sid);
-        detachSession(sid);
-      }
+      stop();
     };
   }, [sid]);
   return snap;
@@ -330,12 +499,22 @@ export async function retryManagerSession(sid: string): Promise<void> {
     recordLoadFailure(sid, e);
   } finally {
     polling.delete(sid);
+    // A load that had given up stopped its watchdog; asking again restarts it.
+    armWatchdog(sid, WATCHDOG_MS);
   }
 }
 
+// The list as last read, as text: a read that returns the same list does not
+// re-render every chat list in the window.
+let summariesText = "";
+
 async function refreshSummaries() {
   try {
-    summaries = await fetchManagerList();
+    const next = await fetchManagerList();
+    const text = JSON.stringify(next);
+    if (text === summariesText) return;
+    summariesText = text;
+    summaries = next;
     notifySummary();
   } catch {
     // Backend not ready / no sessions — ignore.
@@ -370,10 +549,10 @@ export function useManagerSummaries(): ManagerSummary[] {
     void refreshSummaries();
     if (!summaryUnlisten) {
       // Any manager:* event invalidates the summary list. There's no
-      // wildcard listener in Tauri so we re-poll on a 5s interval —
-      // cheap because manager_list is a directory scan + read.
-      const id = setInterval(refreshSummaries, 5000);
-      summaryUnlisten = () => clearInterval(id);
+      // wildcard listener in Tauri so we re-poll every 5s while the window is
+      // in use — a directory scan + read each time — slower behind another
+      // app and not at all while hidden.
+      summaryUnlisten = pollWhileShown(() => void refreshSummaries(), 5000);
     }
     return () => {
       summaryListeners.delete(fn);

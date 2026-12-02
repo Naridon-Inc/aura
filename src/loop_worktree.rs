@@ -270,9 +270,28 @@ fn stash_unpark(repo_root: &Path, parked: &Parked) -> Result<(), String> {
 /// genuinely failed; a `branch -D` failure (e.g. on an already-merged branch)
 /// is logged into the error context but does not by itself fail the call.
 /// Never panics.
+///
+/// Its files are moved aside first, all at once, and deleted in the
+/// background: a worktree with a build shared into it has every file of that
+/// build to delete, seconds of work git would otherwise do while the caller
+/// waits. Git then unregisters a folder that holds only its `.git`. If git
+/// refuses (a locked worktree, say), the files are put back as they were.
+/// Nothing may delete them before git agreed: if this process dies first,
+/// they stay beside the worktree in `.<name>.aura-aside-<pid>-<nanos>`.
 pub fn discard(repo_root: &Path, wt: &LoopWorktree) -> Result<(), String> {
     let repo_str = repo_root.to_string_lossy().into_owned();
     let path_str = wt.path.to_string_lossy().into_owned();
+
+    if let Some(parent) = wt.path.parent() {
+        aura_env::trash::sweep(parent);
+    }
+    // Only a linked worktree (`.git` is a file naming its admin folder): never
+    // a main checkout, whose `.git` holds the repository itself.
+    let aside = if wt.path.join(".git").is_file() {
+        aura_env::trash::empty_out(&wt.path, &[".git"]).ok()
+    } else {
+        None
+    };
 
     // 1. Remove the worktree — this is the one that must succeed.
     let remove_err: Option<String> = match Command::new("git")
@@ -283,6 +302,14 @@ pub fn discard(repo_root: &Path, wt: &LoopWorktree) -> Result<(), String> {
         Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
         Err(e) => Some(format!("spawn git: {e}")),
     };
+    if let Some(aside) = aside {
+        if remove_err.is_none() {
+            aside.delete_later();
+        } else if let Err(e) = aside.put_back() {
+            // Nothing is lost: the error names the folder the files are in.
+            eprintln!("aura: {} could not be put back as it was: {e}", wt.path.display());
+        }
+    }
 
     // 2. Delete the branch — best-effort, failure is tolerated (already merged,
     //    or never created). We don't surface this as a hard error on its own.
@@ -375,6 +402,10 @@ fn short_hash(raw: &str) -> String {
     }
     format!("{:08x}", (hash as u32))
 }
+
+#[cfg(test)]
+#[path = "loop_worktree_discard_tests.rs"]
+mod discard_tests;
 
 #[cfg(test)]
 mod tests {

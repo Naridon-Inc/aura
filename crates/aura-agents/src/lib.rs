@@ -14,7 +14,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::Arc;
 
 pub mod antigravity;
@@ -30,6 +29,7 @@ pub mod opencode;
 pub mod pi;
 pub mod toml_loader;
 pub mod version_cache;
+pub mod version_probe;
 
 /// What the caller wants the provider to produce. Providers may emit
 /// different argv shapes per mode (e.g. claude one-shot vs. stream-json
@@ -398,20 +398,10 @@ pub trait AgentProvider: Send + Sync {
 
     /// `<bin> --version` first line, best-effort. Default reads stdout
     /// with a stderr fallback because some agents print version to
-    /// stderr.
+    /// stderr, and ends a CLI that doesn't answer in time. See
+    /// [`crate::version_probe`].
     fn version(&self) -> Option<String> {
-        let output = Command::new(self.bin_name()).arg("--version").output().ok()?;
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let pick = if stdout.is_empty() {
-            String::from_utf8_lossy(&output.stderr).trim().to_string()
-        } else {
-            stdout
-        };
-        if pick.is_empty() {
-            None
-        } else {
-            Some(pick.lines().next().unwrap_or("unknown").to_string())
-        }
+        version_probe::first_line(self.bin_name())
     }
 
     fn capabilities(&self) -> Capabilities;

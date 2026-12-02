@@ -31,23 +31,38 @@
 //! line is one recorded body. Newest is last on disk and first out of
 //! [`FunctionHistory::entries_for`].
 //!
-//! Two properties keep it small and honest:
+//! Three properties keep it small and honest:
 //!
 //!  * **A body is recorded once.** Re-recording a function whose newest entry
 //!    already carries the same `content_hash` is a no-op, so the twenty pushes
-//!    that follow one edit leave one line, not twenty.
-//!  * **The log is bounded per file.** Past [`FunctionHistory::MAX_PER_FILE`]
-//!    entries the oldest are dropped. The bound is per file rather than per
-//!    function on purpose: a file with forty functions keeps a shallower
+//!    that follow one edit leave one line, not twenty. Names that more than
+//!    one node shares (a struct and its `impl`, a test helper defined in two
+//!    test modules) are compared as a group, so an unchanged file records
+//!    nothing for them either — compared one by one they took turns being
+//!    "changed" and were written again on every run.
+//!  * **The log is bounded per file**, by entries and by bytes. Past
+//!    [`FunctionHistory::MAX_PER_FILE`] entries or
+//!    [`FunctionHistory::MAX_BYTES_PER_FILE`] bytes, older states go first and
+//!    a function's latest state goes last. The bound is per file rather than
+//!    per function on purpose: a file with forty functions keeps a shallower
 //!    history of each, which is the right trade when the alternative is an
 //!    unbounded log in the repo.
+//!  * **Recording never reads a body back.** Deciding what is new needs each
+//!    old line's name, hash and time, so that is all that is parsed; the
+//!    bodies are copied through as text. Reading every old body into memory
+//!    on every run is what made a background capture hold hundreds of
+//!    megabytes.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+mod bounds;
+use bounds::{lines_to_keep, new_states, Stamp};
 
 /// One recorded state of one function.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,6 +105,24 @@ impl FunctionHistory {
     /// cheaper per entry (one body, not one file) and is the only record
     /// behind an uncommitted, un-snapshotted rewind, so it keeps more.
     pub const MAX_PER_FILE: usize = 200;
+
+    /// How many bytes one source file's log keeps.
+    ///
+    /// The entry bound alone let a log reach tens of megabytes: one body can
+    /// be most of a file (this repo's `impl McpServer` is 468 KB, `main` is
+    /// 453 KB), and two hundred of those is not a history anyone reads. Eight
+    /// megabytes holds every function's current state for any file under the
+    /// source bound below several times over, plus a deep history of the
+    /// ordinary small functions, and it is what a recording run reads.
+    pub const MAX_BYTES_PER_FILE: usize = 8 * 1024 * 1024;
+
+    /// A source file larger than this is not recorded at all.
+    ///
+    /// Two megabytes is more than twice the largest hand-written file in this
+    /// repo. Past it a file is generated or bundled, its "functions" are not
+    /// what anyone rewinds, and parsing it would be the most expensive thing
+    /// a background capture does.
+    pub const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 
     /// The log directory under the current repo.
     pub fn open() -> Self {
@@ -241,9 +274,9 @@ impl FunctionHistory {
     /// operation the user asked for.
     pub fn record(&self, entries: &[Entry]) -> usize {
         let mut written = 0;
-        // Group by file so one source file is read, appended and pruned once
-        // even when a push carries forty of its functions.
-        let mut by_file: std::collections::BTreeMap<&str, Vec<&Entry>> = Default::default();
+        // Group by file so one source file is read and written once even when
+        // a push carries forty of its functions.
+        let mut by_file: BTreeMap<&str, Vec<&Entry>> = BTreeMap::new();
         for e in entries {
             by_file.entry(e.file_path.as_str()).or_default().push(e);
         }
@@ -257,69 +290,113 @@ impl FunctionHistory {
         if fs::create_dir_all(&self.dir).is_err() {
             return 0;
         }
-        let existing = self.entries_for(file_path);
-        let newest_hash = |name: &str| -> Option<String> {
-            existing
-                .iter()
-                .find(|e| e.function_name == name)
-                .map(|e| e.content_hash.clone())
-        };
-
-        let mut lines = String::new();
-        let mut written = 0;
-        let mut just_written: Vec<(String, String)> = Vec::new();
-        for e in group {
-            let already = newest_hash(&e.function_name);
-            let in_batch = just_written
-                .iter()
-                .find(|(n, _)| n == &e.function_name)
-                .map(|(_, h)| h.clone());
-            if in_batch.as_deref().or(already.as_deref()) == Some(e.content_hash.as_str()) {
-                continue;
-            }
-            let Ok(line) = serde_json::to_string(e) else { continue };
-            lines.push_str(&line);
-            lines.push('\n');
-            just_written.push((e.function_name.clone(), e.content_hash.clone()));
-            written += 1;
-        }
-        if written == 0 {
-            return 0;
-        }
-
         let path = self.log_path(file_path);
-        let appended = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(lines.as_bytes()));
-        if appended.is_err() {
+        let old = fs::read_to_string(&path).unwrap_or_default();
+        let old_lines: Vec<&str> = old.lines().filter(|l| !l.trim().is_empty()).collect();
+        let stamps: Vec<Option<Stamp>> = old_lines
+            .iter()
+            .map(|l| serde_json::from_str::<Stamp>(l).ok())
+            .collect();
+
+        let mut new_lines: Vec<String> = Vec::new();
+        for e in new_states(&stamps, group) {
+            if let Ok(line) = serde_json::to_string(e) {
+                new_lines.push(line);
+            }
+        }
+        if new_lines.is_empty() {
             return 0;
         }
+        let written = new_lines.len();
 
-        self.prune(&path);
-        written
+        let new_bytes: usize = new_lines.iter().map(|l| l.len() + 1).sum();
+        let old_bytes: usize = old_lines.iter().map(|l| l.len() + 1).sum();
+        let over = old_lines.len() + new_lines.len() > Self::MAX_PER_FILE
+            || old_bytes + new_bytes > Self::MAX_BYTES_PER_FILE;
+
+        if !over {
+            let mut text = new_lines.join("\n");
+            text.push('\n');
+            let appended = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(text.as_bytes()));
+            return if appended.is_ok() { written } else { 0 };
+        }
+
+        let keep = lines_to_keep(&old_lines, &stamps, &new_lines);
+        let mut body = String::with_capacity(old_bytes.min(Self::MAX_BYTES_PER_FILE) + new_bytes);
+        for (line, kept) in old_lines.iter().zip(&keep) {
+            if *kept {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        // The line bound covers the new states too: a batch larger than the
+        // whole bound keeps its newest end, as it always did.
+        let first_new = new_lines.len().saturating_sub(Self::MAX_PER_FILE);
+        for line in &new_lines[first_new..] {
+            body.push_str(line);
+            body.push('\n');
+        }
+        if self.replace(&path, &body) { written } else { 0 }
     }
 
-    /// Drop the oldest lines once a log is past its bound.
-    ///
-    /// Rewritten via tmp + rename so a crash mid-prune leaves the whole old
-    /// log rather than a truncated one — the same rule the rewind write
-    /// itself follows, and for the same reason: this file is somebody's only
-    /// copy of code that was never committed.
-    fn prune(&self, path: &Path) {
-        let Ok(text) = fs::read_to_string(path) else { return };
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        if lines.len() <= Self::MAX_PER_FILE {
-            return;
-        }
-        let keep = &lines[lines.len() - Self::MAX_PER_FILE..];
-        let mut body = keep.join("\n");
-        body.push('\n');
-
-        let tmp = path.with_extension("jsonl.tmp");
-        if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, path).is_err() {
+    /// Replace a log with `body` via a temporary file and a rename, so a crash
+    /// or a deadline at any point leaves the whole old log or the whole new
+    /// one — this file is somebody's only copy of code that was never
+    /// committed. The temporary name is this process's own, so two captures
+    /// pruning the same log at once cannot write into each other's file.
+    fn replace(&self, path: &Path, body: &str) -> bool {
+        self.sweep_abandoned_temporaries(path);
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let tmp = path.with_file_name(format!(
+            "{name}.{}.{}.tmp",
+            std::process::id(),
+            now_ms()
+        ));
+        if fs::write(&tmp, body).is_err() {
             let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    /// Remove temporaries a process left behind for this log when it was
+    /// stopped between writing and renaming one — including the single fixed
+    /// name older builds used. Ten minutes is far longer than any write takes,
+    /// so nothing removed here is still being written.
+    fn sweep_abandoned_temporaries(&self, path: &Path) {
+        const ABANDONED_AFTER: Duration = Duration::from_secs(600);
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let prefix = format!("{name}.");
+        let Ok(dir) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in dir.flatten() {
+            let file_name = entry.file_name();
+            let Some(candidate) = file_name.to_str() else { continue };
+            if !candidate.starts_with(&prefix) || !candidate.ends_with(".tmp") {
+                continue;
+            }
+            let old_enough = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age >= ABANDONED_AFTER);
+            if old_enough {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -343,12 +420,20 @@ pub fn record_files(history: &FunctionHistory, files: &[String]) -> usize {
     };
     let by = crate::live_events::git_user();
     let at = now_ms();
-    let mut entries: Vec<Entry> = Vec::new();
+    let mut written = 0;
 
+    // One file at a time, recorded before the next is read: the bodies of
+    // one file are all that is ever held, however many files were named.
     for file_path in files {
         let path = Path::new(file_path);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext.is_empty() {
+            continue;
+        }
+        let small_enough = fs::metadata(path)
+            .map(|m| m.len() <= FunctionHistory::MAX_SOURCE_BYTES)
+            .unwrap_or(false);
+        if !small_enough {
             continue;
         }
         let Ok(source) = fs::read_to_string(path) else {
@@ -357,11 +442,13 @@ pub fn record_files(history: &FunctionHistory, files: &[String]) -> usize {
         let Ok(nodes) = parser.parse_file(&source, ext) else {
             continue;
         };
+        let bodies = crate::function_body::FunctionBodies::new(&source);
+        let mut entries: Vec<Entry> = Vec::new();
         for node in &nodes {
             let Some(identifier) = node.identifier.as_ref() else {
                 continue;
             };
-            let Some(body) = crate::live_sync::extract_function_body(&source, identifier) else {
+            let Some(body) = bodies.body_of(identifier) else {
                 continue;
             };
             if body.trim().is_empty() {
@@ -377,9 +464,9 @@ pub fn record_files(history: &FunctionHistory, files: &[String]) -> usize {
                 recorded_by: by.clone(),
             });
         }
+        written += history.record(&entries);
     }
-
-    history.record(&entries)
+    written
 }
 
 /// How many files a fall-back sweep will parse when the caller named none.
@@ -725,5 +812,18 @@ mod tests {
             FALLBACK_MAX_FILES,
             "a hook firing mid-rebase does not turn into a repo-wide parse"
         );
+    }
+
+    #[test]
+    fn a_source_file_past_the_size_bound_is_not_recorded() {
+        let mut big = String::from("pub fn alpha() -> u8 {\n    1\n}\n");
+        while (big.len() as u64) <= FunctionHistory::MAX_SOURCE_BYTES {
+            big.push_str("// padding padding padding padding padding padding padding padding\n");
+        }
+        let d = repo_with_source(&big);
+        let h = store_in(d.path());
+        assert_eq!(record_for_intent(&h, d.path(), &["src/lib.rs".to_string()]), 0);
+        fs::write(d.path().join("src/lib.rs"), TWO_FNS).unwrap();
+        assert_eq!(record_for_intent(&h, d.path(), &["src/lib.rs".to_string()]), 2);
     }
 }

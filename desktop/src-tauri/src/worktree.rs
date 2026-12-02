@@ -503,7 +503,9 @@ pub async fn worktree_create_managed(
 ) -> Result<ManagedWorktree, String> {
     crate::blocking::run(move || {
         let start = resolve_start_point(&repo_root, &start_raw)?;
-        create_managed_worktree(&repo_root, &branch, &start)
+        let made = create_managed_worktree(&repo_root, &branch, &start)?;
+        crate::warm_start::warm_detached(Path::new(&repo_root), Path::new(&made.path));
+        Ok(made)
     })
     .await
 }

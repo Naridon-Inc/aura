@@ -32,6 +32,19 @@ watchMotionClock();
 // paths and prompts.
 installErrorReporting();
 
+// React's development build records a performance measure, with a props diff
+// attached, for every component it re-renders, and WebKit keeps every one of
+// them until they are cleared. Over a working day of polls that re-render
+// something every few seconds that was most of the page's growth in a dev
+// app (hundreds of megabytes). Nothing in the app reads them; Web Inspector's
+// timeline still shows the recent ones. Production builds record none.
+if (import.meta.env.DEV) {
+  window.setInterval(() => {
+    performance.clearMeasures();
+    performance.clearMarks();
+  }, 30_000);
+}
+
 // Ask once, up front, which cloud this app is talking to, so the chat, Pages
 // and voice sockets never open against a literal `auravcs.com` while the rest
 // of the app is pointed at a staging or self-hosted server. Fire and forget —

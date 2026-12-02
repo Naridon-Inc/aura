@@ -1,10 +1,11 @@
 // `aura validate-tool` — a real, fire-and-forget gatekeeper for AI agent
 // tool calls. Reads a single JSON object describing the tool the agent is
 // about to run, classifies whether the action is destructive, and emits a
-// single-line JSON verdict the shell backend (or a Claude Code PreToolUse
-// hook) renders in a gate dialog.
+// PreToolUse answer when it objects (see `hook_answer`): "ask" or "deny".
+// With no objection it prints nothing, because a printed "allow" would skip
+// the person's own permission prompt.
 //
-// The verdict is the contract:
+// The verdict, inside this module:
 //   {"decision":"allow"|"ask"|"deny",
 //    "severity":"info"|"warn"|"danger",
 //    "title":"<short>","reason":"<human-readable why/what>",
@@ -45,6 +46,7 @@ use time::OffsetDateTime;
 
 use crate::intent_query::read_all_rows;
 use crate::parser::SemanticParser;
+use crate::resident::outlines::Outliner;
 use crate::tool_normalize::{self, CanonicalOperation, CanonicalTool, CommandSegment};
 
 /// The bundled default policy — used when no `.aura/policy.toml` is present
@@ -121,8 +123,7 @@ impl Verdict {
     /// error on every tool call. We map our verdict 1:1 onto the envelope:
     /// `decision` ("allow"|"ask"|"deny") is already the exact `permissionDecision`
     /// enum, and `reason` becomes `permissionDecisionReason`. The richer
-    /// gate-card fields still reach the desktop via the parked-card path, not
-    /// stdout.
+    /// gate-card fields are not on stdout.
     fn to_hook_stdout(&self) -> Value {
         json!({
             "hookSpecificOutput": {
@@ -132,10 +133,19 @@ impl Verdict {
             },
         })
     }
+
+    /// What the hook prints. Only an objection is printed. Claude Code takes
+    /// "allow" as an approval and skips its permission prompt, and not
+    /// objecting (not on the destructive list, covered by an intent the agent
+    /// wrote) is not the person's approval.
+    fn hook_answer(&self) -> Option<Value> {
+        (self.decision != "allow").then(|| self.to_hook_stdout())
+    }
 }
 
 /// Entry point for `aura validate-tool`. Reads STDIN, decides, prints one
-/// JSON line to STDOUT. Always returns `Ok(())` — the caller exits 0.
+/// JSON line to STDOUT when it objects and nothing when it doesn't. Always
+/// returns `Ok(())` — the caller exits 0.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw = String::new();
     // Best-effort read; an empty/closed STDIN is treated as a malformed
@@ -157,7 +167,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
 
-    println!("{}", verdict.to_hook_stdout());
+    if !answer(&verdict) {
+        // Stopped at its limit first, and "ask" is already on stdout.
+        return Ok(());
+    }
 
     // Awareness auto-emit (M3c): once we've allowed an edit, announce it on the
     // Team Radar so teammates/agents see it BEFORE the commit. Throttled and
@@ -168,6 +181,37 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Whether this process has given its verdict, printed or silent. A hook
+/// reads one JSON document: a second one makes both unreadable.
+static ANSWERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// Give `verdict` unless one was given already. Returns whether it was.
+fn answer(verdict: &Verdict) -> bool {
+    use std::io::Write;
+    let mut answered = ANSWERED.lock().unwrap_or_else(|held| held.into_inner());
+    if *answered {
+        return false;
+    }
+    *answered = true;
+    if let Some(said) = verdict.hook_answer() {
+        println!("{said}");
+        let _ = std::io::stdout().flush();
+    }
+    true
+}
+
+/// The answer of a check stopped at its limit (see `hook_limits`). Saying
+/// nothing would let the call through, so it asks.
+pub(crate) fn answer_stopped(why: &str) {
+    answer(&Verdict {
+        decision: "ask",
+        severity: "warn",
+        title: "Safety check did not finish".to_string(),
+        reason: format!("Aura's safety check {why}, so this action was not checked. Confirm it before it runs."),
+        details: json!({ "stopped": why }),
+    });
 }
 
 /// The gate's answer for one tool call, for a caller that is not a hook.
@@ -1105,14 +1149,21 @@ fn proposed_new_source(input: &Value, old_src: &str) -> Option<String> {
 /// named symbols that exist in the old body but are absent in the new one.
 /// Returns `None` when the file isn't a parseable language (so the caller can
 /// fall back to the truncating-overwrite path).
+///
+/// Inside the resident, an outline of either text that was parsed moments ago
+/// (the last edit's "after" is usually this edit's "before") comes from
+/// memory. It is keyed by the exact text, so it is the same outline a parse
+/// would produce.
 fn removed_symbols(abs: &Path, old_src: &str, new_src: &str) -> Option<Vec<String>> {
     let ext = ext_of(abs)?;
-    let mut parser = SemanticParser::new().ok()?;
-    let old_nodes = parser.parse_file(old_src, &ext).ok()?;
-    let new_nodes = parser.parse_file(new_src, &ext).ok()?;
+    let mut outliner = Outliner::default();
+    let old_outline = outliner.outline(old_src, &ext)?;
+    let new_outline = outliner.outline(new_src, &ext)?;
+    let old_keys: Vec<_> = old_outline.iter().map(|s| s.key()).collect();
+    let new_keys: Vec<_> = new_outline.iter().map(|s| s.key()).collect();
 
     let mut removed = Vec::new();
-    for (ident, action) in SemanticParser::diff_nodes(&old_nodes, &new_nodes) {
+    for (ident, action) in SemanticParser::diff_keys(&old_keys, &new_keys) {
         if action != "deleted" {
             continue;
         }
@@ -1370,7 +1421,14 @@ pub(crate) fn resolve_repo_root(cwd: Option<&str>) -> PathBuf {
         .filter(|p| p.exists())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
+    resolve_repo_root_within(start, None)
+}
 
+/// The walk behind [`resolve_repo_root`], from `start` up to and including
+/// `ceiling` (the filesystem root when `None`) and no further. Only tests
+/// pass a ceiling: their scratch folders sit wherever `TMPDIR` points, which
+/// can be inside some checkout, and the walk must not find that one.
+fn resolve_repo_root_within(start: PathBuf, ceiling: Option<&Path>) -> PathBuf {
     let mut aura_only: Option<PathBuf> = None;
     let mut cur = start.as_path();
     loop {
@@ -1381,6 +1439,9 @@ pub(crate) fn resolve_repo_root(cwd: Option<&str>) -> PathBuf {
         }
         if aura_only.is_none() && cur.join(".aura").exists() {
             aura_only = Some(cur.to_path_buf());
+        }
+        if ceiling == Some(cur) {
+            break;
         }
         match cur.parent() {
             Some(p) => cur = p,
@@ -1475,7 +1536,14 @@ mod coverage_tests {
 
 #[cfg(test)]
 mod root_tests {
-    use super::resolve_repo_root;
+    use super::resolve_repo_root_within;
+    use std::path::{Path, PathBuf};
+
+    /// The walk from `from`, kept inside the test's own folder `top` so a
+    /// checkout around `TMPDIR` never answers for it.
+    fn root_from(from: &Path, top: &Path) -> PathBuf {
+        resolve_repo_root_within(from.to_path_buf(), Some(top))
+    }
 
     /// Aura scatters cache directories through a repo — every sub-crate an
     /// agent has worked in ends up with its own `.aura/`. None of them hold an
@@ -1490,7 +1558,7 @@ mod root_tests {
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(crate_dir.join(".aura").join("sessions")).unwrap();
 
-        assert_eq!(resolve_repo_root(Some(crate_dir.to_str().unwrap())), repo);
+        assert_eq!(root_from(&crate_dir, tmp.path()), repo);
     }
 
     /// A linked worktree carries `.git` as a *file*, not a directory, and it is
@@ -1505,7 +1573,7 @@ mod root_tests {
         std::fs::create_dir_all(wt.join("src")).unwrap();
         std::fs::write(wt.join(".git"), "gitdir: /elsewhere\n").unwrap();
 
-        assert_eq!(resolve_repo_root(Some(wt.join("src").to_str().unwrap())), wt);
+        assert_eq!(root_from(&wt.join("src"), tmp.path()), wt);
     }
 
     /// With no checkout anywhere above it, an `.aura` directory is the best
@@ -1518,7 +1586,24 @@ mod root_tests {
         std::fs::create_dir_all(home.join(".aura")).unwrap();
         std::fs::create_dir_all(&deep).unwrap();
 
-        assert_eq!(resolve_repo_root(Some(deep.to_str().unwrap())), home);
+        assert_eq!(root_from(&deep, tmp.path()), home);
+    }
+
+    /// The test above, in a scratch folder that is itself inside a checkout:
+    /// what `TMPDIR` pointing into a worktree looks like. The walk stops at
+    /// the ceiling and never reports the enclosing checkout.
+    #[test]
+    fn a_checkout_above_the_ceiling_is_never_reached() {
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outer.path().join(".git")).unwrap();
+        let top = outer.path().join("tmp");
+        let home = top.join("standalone");
+        let deep = home.join("a");
+        std::fs::create_dir_all(home.join(".aura")).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+
+        assert_eq!(root_from(&deep, &top), home);
+        assert_eq!(root_from(&deep, outer.path()), outer.path(), "without the ceiling it is found");
     }
 }
 

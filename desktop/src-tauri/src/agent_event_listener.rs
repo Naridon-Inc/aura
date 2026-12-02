@@ -23,10 +23,11 @@
 //! control plane*. Claude Code's lifecycle hooks honor the reply body:
 //!   * we autonomously capture intent + snapshots on every event (so a
 //!     coding agent that skips self-reporting still gets covered);
-//!   * on `pre_tool_use` we run `aura validate-tool` and return a
-//!     tiered allow / deny / ask verdict. An `ask` blocks the HTTP
-//!     connection while a human confirms in the UI (up to 600s),
-//!     failing CLOSED on timeout.
+//!   * on `pre_tool_use` we run `aura validate-tool` and pass a deny on.
+//!     An `ask` blocks the HTTP connection while a human confirms in the
+//!     UI (up to 600s), failing CLOSED on timeout. With no objection we
+//!     reply with no decision, never "allow": only the human's click
+//!     approves, because Claude skips its own prompt on an "allow".
 //!
 //! Path shape: POST /agent-event/<session_id>
 //! Body:       JSON matching `cmd_agent_pty::CliAgentEvent`
@@ -186,18 +187,33 @@ struct AgentGateRequest {
     created_at: u64,
 }
 
-/// The verdict line `aura validate-tool` writes to stdout.
+/// The one line `aura validate-tool` writes to stdout: Claude's hook envelope.
+#[derive(serde::Deserialize)]
+struct HookStdout {
+    #[serde(rename = "hookSpecificOutput")]
+    verdict: ToolVerdict,
+}
+
+/// What is inside that envelope.
 #[derive(serde::Deserialize)]
 struct ToolVerdict {
+    #[serde(rename = "permissionDecision")]
     decision: String,
     #[serde(default)]
     severity: String,
     #[serde(default)]
     title: String,
-    #[serde(default)]
+    #[serde(rename = "permissionDecisionReason", default)]
     reason: String,
     #[serde(default)]
     details: serde_json::Value,
+}
+
+/// The verdict in validate-tool's stdout. It prints nothing when it has no
+/// objection, so `None` is "no opinion", never an approval.
+fn read_verdict(stdout: &str) -> Option<ToolVerdict> {
+    let line = stdout.lines().rev().find(|l| !l.trim().is_empty())?;
+    serde_json::from_str::<HookStdout>(line.trim()).ok().map(|out| out.verdict)
 }
 
 /// Bind on 127.0.0.1:0 (kernel picks port) and spawn the accept loop.
@@ -471,9 +487,9 @@ fn snapshot_file(file: &str, cwd: Option<&str>) {
 
 /// Run `aura validate-tool` against the full received body and turn its
 /// verdict into a hook reply, escalating `ask` to a blocking human gate.
-/// Fails OPEN (allow) on any validator/parse error so a validator bug can
-/// never brick the agent — except the explicit human-`ask` timeout, which
-/// fails CLOSED (deny).
+/// With no verdict (no objection, or a validator that failed) it has no
+/// opinion: the agent's own permission flow decides. Only the person's answer
+/// in `human_gate` approves; that gate's timeout fails CLOSED (deny).
 async fn evaluate_gate(
     app: &AppHandle,
     gates: &Arc<GateRegistry>,
@@ -482,34 +498,79 @@ async fn evaluate_gate(
     body: &[u8],
     cwd: Option<&str>,
 ) -> HookReply {
-    let verdict = match run_validate_tool(body, cwd).await {
-        Some(v) => v,
-        // No verdict (spawn failed, malformed output, …) → fail open.
-        None => return HookReply::default(),
-    };
+    let verdict = run_validate_tool(body, cwd).await;
+    match &verdict {
+        Some(v) if v.decision == "ask" => human_gate(app, gates, event, session_id, v).await,
+        _ => settled(verdict.as_ref()),
+    }
+}
 
-    match verdict.decision.as_str() {
-        "deny" => HookReply {
+/// The reply when nobody needs to be asked: a deny, or no opinion. An "allow"
+/// (an older CLI prints one for anything off its destructive list) is no
+/// opinion too, because Claude would take it as the person's approval.
+fn settled(verdict: Option<&ToolVerdict>) -> HookReply {
+    match verdict {
+        Some(v) if v.decision == "deny" => HookReply {
             permission_decision: Some("deny".to_string()),
-            permission_decision_reason: Some(verdict.reason.clone()),
+            permission_decision_reason: Some(v.reason.clone()),
             additional_context: None,
         },
-        "ask" => human_gate(app, gates, event, session_id, &verdict).await,
-        // "allow" and anything unexpected → allow. A short capture note
-        // rides along so the agent's transcript shows Aura vetted it.
-        _ => HookReply {
-            permission_decision: Some("allow".to_string()),
-            permission_decision_reason: Some(verdict.reason.clone()),
-            additional_context: None,
-        },
+        _ => HookReply::default(),
     }
 }
 
 /// Spawn `aura validate-tool`, pipe the full body to its stdin, and parse
 /// the single verdict line from stdout. Bounded by a short timeout so a
-/// wedged validator never holds the connection (the allow path must be
-/// fast). Returns None on any failure → caller fails open.
+/// wedged validator never holds the connection (the no-objection path must be
+/// fast). Returns None with no objection or on any failure → no opinion.
 async fn run_validate_tool(body: &[u8], cwd: Option<&str>) -> Option<ToolVerdict> {
+    let out = validator_output(body, cwd).await?;
+    read_verdict(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Aura's word on one call, for a caller that must tell silence from failure.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ToolCheck {
+    NoObjection,
+    Ask(String),
+    Deny(String),
+    Failed,
+}
+
+pub(crate) async fn check_tool(
+    session_id: &str,
+    cwd: &str,
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+) -> ToolCheck {
+    let body = serde_json::json!({
+        "session_id": session_id,
+        "cwd": cwd,
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+    });
+    match validator_output(body.to_string().as_bytes(), Some(cwd)).await {
+        Some(out) if out.status.success() => read_check(&String::from_utf8_lossy(&out.stdout)),
+        _ => ToolCheck::Failed,
+    }
+}
+
+fn read_check(stdout: &str) -> ToolCheck {
+    if stdout.trim().is_empty() {
+        return ToolCheck::NoObjection;
+    }
+    let Some(verdict) = read_verdict(stdout) else { return ToolCheck::Failed };
+    match verdict.decision.as_str() {
+        "deny" => ToolCheck::Deny(verdict.reason),
+        "ask" => ToolCheck::Ask(verdict.reason),
+        // An older CLI's way of saying it has no objection.
+        "allow" => ToolCheck::NoObjection,
+        _ => ToolCheck::Failed,
+    }
+}
+
+/// Run `aura validate-tool`. `None` when it could not run or did not finish.
+async fn validator_output(body: &[u8], cwd: Option<&str>) -> Option<std::process::Output> {
     use tokio::io::AsyncWriteExt as _;
     use tokio::process::Command;
 
@@ -525,23 +586,17 @@ async fn run_validate_tool(body: &[u8], cwd: Option<&str>) -> Option<ToolVerdict
     }
 
     let mut child = cmd.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // Write may block if the child never drains; the outer timeout
-        // bounds the whole interaction.
-        let _ = stdin.write_all(body).await;
-        let _ = stdin.shutdown().await;
-        drop(stdin);
-    }
-
-    // validate-tool always exits 0 and prints one JSON line quickly. Cap
-    // at 5s so a misbehaving validator can't stall the agent.
-    let out = match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
-        _ => return None,
+    let exchange = async move {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(body).await;
+            let _ = stdin.shutdown().await;
+        }
+        child.wait_with_output().await
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout.lines().rev().find(|l| !l.trim().is_empty())?;
-    serde_json::from_str::<ToolVerdict>(line.trim()).ok()
+
+    // validate-tool always exits 0 and prints at most one line, quickly. Cap
+    // at 5s, the write included, so a misbehaving validator can't stall the agent.
+    tokio::time::timeout(Duration::from_secs(5), exchange).await.ok()?.ok()
 }
 
 /// The blocking human-confirmation path. Registers a oneshot, broadcasts
@@ -686,11 +741,14 @@ fn extract_gate_fields(
 }
 
 /// Concise summary for the intent log, derived from the event shape.
+///
+/// The log is committed with the repo and can sync to the team, so this says
+/// what happened and never quotes it: no command, prompt or reply.
 fn summarize_event(event: &CliAgentEvent) -> String {
     match event.event.as_str() {
         "pre_tool_use" | "post_tool_use" => {
             let tool = event.tool_name.as_deref().unwrap_or("tool");
-            let target = gate_target(event);
+            let target = touched_file(event);
             let verb = if event.event == "pre_tool_use" {
                 "running"
             } else {
@@ -701,49 +759,20 @@ fn summarize_event(event: &CliAgentEvent) -> String {
                 None => format!("{verb} {tool}"),
             }
         }
-        "user_prompt_submit" => {
-            let q = event
-                .query
-                .as_deref()
-                .or(event.summary.as_deref())
-                .unwrap_or("");
-            if q.is_empty() {
-                "user prompt submitted".to_string()
-            } else {
-                format!("user prompt: {}", truncate(q, 160))
-            }
-        }
-        "stop" => {
-            let r = event
-                .summary
-                .as_deref()
-                .or(event.response.as_deref())
-                .unwrap_or("");
-            if r.is_empty() {
-                "agent turn complete".to_string()
-            } else {
-                format!("agent turn complete: {}", truncate(r, 160))
-            }
-        }
+        "user_prompt_submit" => "user prompt submitted".to_string(),
+        "stop" => "agent turn complete".to_string(),
         other => format!("agent event: {other}"),
     }
 }
 
-/// Best target label for a tool event — the file it touched, or the
-/// command it ran, or nothing.
-fn gate_target(event: &CliAgentEvent) -> Option<String> {
+/// The name of the file a tool event touched, or nothing. Never its command:
+/// a command's arguments are where tokens and passwords are.
+fn touched_file(event: &CliAgentEvent) -> Option<String> {
     let input = event.tool_input.as_ref()?;
     for k in ["file_path", "path", "filePath", "notebook_path"] {
         if let Some(s) = input.get(k).and_then(|v| v.as_str()) {
             if !s.is_empty() {
                 return Some(file_label(s));
-            }
-        }
-    }
-    for k in ["command", "cmd"] {
-        if let Some(s) = input.get(k).and_then(|v| v.as_str()) {
-            if !s.is_empty() {
-                return Some(truncate(s, 120));
             }
         }
     }
@@ -889,7 +918,68 @@ async fn write_response(
 
 #[cfg(test)]
 mod tests {
-    use super::attributable_agent;
+    use super::{attributable_agent, read_verdict, settled, summarize_event};
+
+    fn said(mut event: serde_json::Value) -> String {
+        event["v"] = 1.into();
+        event["agent"] = "claude".into();
+        summarize_event(&serde_json::from_value(event).expect("an event"))
+    }
+
+    #[test]
+    fn the_log_says_what_happened_and_never_quotes_it() {
+        let fake = "FAKEVALUE7731";
+        let command = said(serde_json::json!({
+            "event": "pre_tool_use", "tool_name": "Bash",
+            "tool_input": { "command": format!("curl -H 'x-key: {fake}' host.invalid") },
+        }));
+        assert_eq!(command, "running Bash");
+        let short_key = said(serde_json::json!({
+            "event": "post_tool_use", "tool_name": "exec", "tool_input": { "cmd": fake },
+        }));
+        assert_eq!(short_key, "ran exec");
+        let prompt = said(serde_json::json!({ "event": "user_prompt_submit", "query": fake, "summary": fake }));
+        assert_eq!(prompt, "user prompt submitted");
+        let reply = said(serde_json::json!({ "event": "stop", "response": fake, "summary": fake }));
+        assert_eq!(reply, "agent turn complete");
+    }
+
+    #[test]
+    fn the_log_still_names_the_file_a_tool_touched() {
+        let edit = said(serde_json::json!({
+            "event": "post_tool_use", "tool_name": "Edit",
+            "tool_input": { "file_path": "/work/app/src/main.rs", "old_string": "a", "new_string": "b" },
+        }));
+        assert_eq!(edit, "ran Edit on main.rs");
+    }
+
+    /// Copied from what `aura validate-tool` prints.
+    fn printed(decision: &str) -> String {
+        format!(
+            r#"{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":"{decision}","permissionDecisionReason":"why"}}}}"#
+        ) + "\n"
+    }
+
+    #[test]
+    fn what_the_cli_prints_is_read() {
+        for decision in ["ask", "deny", "allow"] {
+            let verdict = read_verdict(&printed(decision)).expect(decision);
+            assert_eq!(verdict.decision, decision);
+            assert_eq!(verdict.reason, "why");
+        }
+    }
+
+    #[test]
+    fn only_a_deny_is_settled_with_a_decision() {
+        let denied = settled(read_verdict(&printed("deny")).as_ref());
+        assert_eq!(denied.permission_decision.as_deref(), Some("deny"));
+        assert_eq!(denied.permission_decision_reason.as_deref(), Some("why"));
+
+        for stdout in [printed("allow"), String::new(), "not json".to_string()] {
+            let reply = settled(read_verdict(&stdout).as_ref());
+            assert!(reply.permission_decision.is_none(), "{stdout}");
+        }
+    }
 
     #[test]
     fn the_agent_the_plugin_named_is_the_one_credited() {
@@ -904,5 +994,26 @@ mod tests {
         for placeholder in ["hook_auto", "HOOK_AUTO", "unknown", "none", "n/a", "", "   "] {
             assert_eq!(attributable_agent(placeholder), None, "{placeholder}");
         }
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_no_objection_and_garbage_is_a_failed_check() {
+        let said = |decision: &str| {
+            serde_json::json!({ "hookSpecificOutput": {
+                "permissionDecision": decision, "permissionDecisionReason": "why",
+            }})
+            .to_string()
+        };
+        assert_eq!(read_check(""), ToolCheck::NoObjection);
+        assert_eq!(read_check(&said("allow")), ToolCheck::NoObjection);
+        assert_eq!(read_check(&said("ask")), ToolCheck::Ask("why".into()));
+        assert_eq!(read_check(&said("deny")), ToolCheck::Deny("why".into()));
+        assert_eq!(read_check(&said("maybe")), ToolCheck::Failed);
+        assert_eq!(read_check("panicked at"), ToolCheck::Failed);
     }
 }

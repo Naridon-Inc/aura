@@ -24,10 +24,10 @@ pub(crate) struct Turn {
     pub writes: Vec<String>,
 }
 
-/// A file about to be written.
+/// A file about to be written. It carries no reason: the proxy has only the
+/// prompt, and a snapshot's reason becomes the text of a logged row.
 pub(crate) struct WriteAt<'a> {
     pub path: &'a str,
-    pub why: &'a str,
     pub session: &'a str,
     pub cwd: &'a str,
 }
@@ -84,8 +84,7 @@ impl Effects for LiveEffects {
         let root = repo_root(at.cwd);
         let path = repo_relative(&root, at.path);
         let mut c = self.aura(&root);
-        c.args(["snapshot-file", "--trigger", "acp_proxy_pre_write", "--agent", &self.agent])
-            .args(["--why", at.why]);
+        c.args(["snapshot-file", "--trigger", "acp_proxy_pre_write", "--agent", &self.agent]);
         if !at.session.is_empty() {
             c.args(["--session", at.session]);
         }
@@ -99,13 +98,7 @@ impl Effects for LiveEffects {
     fn log_turn(&mut self, turn: &Turn, stop_reason: &str) {
         let root = repo_root(&turn.cwd);
         let writes: Vec<String> = turn.writes.iter().map(|w| repo_relative(&root, w)).collect();
-        let mut text = one_line(&turn.prompt, 400);
-        if text.is_empty() {
-            text = format!("{} edited {} file(s) over ACP", self.agent, writes.len());
-        }
-        if stop_reason != "end_turn" {
-            text.push_str(&format!(" (turn ended: {stop_reason})"));
-        }
+        let text = turn_text(&self.agent, writes.len(), stop_reason);
         let mut c = self.aura(&root);
         c.args(["log-intent", "--type", intent_type_for(&turn.prompt)])
             .args(["--source", "acp_proxy", "--tool", "acp-proxy"])
@@ -113,7 +106,7 @@ impl Effects for LiveEffects {
         if !turn.session_id.is_empty() {
             c.args(["--session", &turn.session_id]);
         }
-        // The person's words may start with a dash; they are still the text.
+        // `--` because the agent's name starts the text and is not ours.
         c.args(["--", &text]);
         let _ = c.status();
     }
@@ -126,6 +119,16 @@ impl Effects for LiveEffects {
             Gate::Pass
         }
     }
+}
+
+/// What a turn's row says. Never the prompt: the log is committed with the
+/// repo. The ending is what readers take for "nobody stated a reason".
+fn turn_text(agent: &str, files: usize, stop_reason: &str) -> String {
+    let ended = match stop_reason {
+        "end_turn" => String::new(),
+        other => format!(" (turn ended: {})", one_line(other, 40)),
+    };
+    format!("{agent} edited {files} file(s) over ACP{ended}; no reason was stated")
 }
 
 fn repo_root(cwd: &str) -> PathBuf {

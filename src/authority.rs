@@ -80,7 +80,8 @@ pub struct CommitGate {
 /// `settings.local.json` (this machine only) count: a hook in either
 /// one really runs.
 pub struct ToolGate {
-    /// `aura validate-tool` runs before each tool call here.
+    /// `aura validate-tool` runs before tool calls here. As `aura enable`
+    /// wires it, that is shell commands and edits.
     pub grants_enforced: bool,
     /// Some other PreToolUse hook is wired — including Aura's own app
     /// gatekeeper, which gates by its own rules and knows nothing about
@@ -329,7 +330,7 @@ pub fn lines(a: &Authority) -> Vec<String> {
     }
     if let Some(secs) = a.commit_gate.timeout_secs {
         out.push(format!(
-            "Escape hatch: the hook gives up after {secs}s and lets the commit through.",
+            "Escape hatch: the hook gives up after {secs}s, or at its memory ceiling, and lets the commit through.",
         ));
     }
 
@@ -354,8 +355,8 @@ pub fn lines(a: &Authority) -> Vec<String> {
     } else {
         out.push(format!(
             "Nothing checks an agent's tool calls here, so {trio} go straight through. \
-             `aura enable` puts `aura validate-tool` in front of every call — that is what \
-             makes those three need a human grant.",
+             `aura enable` puts `aura validate-tool` in front of shell commands and edits — \
+             that is what makes those three need a human grant.",
         ));
     }
 

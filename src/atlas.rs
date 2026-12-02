@@ -38,10 +38,13 @@ use serde::Serialize;
 
 use crate::callgraph::ReverseGraph;
 use crate::checkpoint::CheckpointStore;
+use crate::checkpoint_stream::NodeFlow;
 use crate::entrypoints::{self, EntryKind, EntryPoint};
 use crate::gsd::{CognitiveLabor, GsdEngine};
 use crate::models::AstNode;
 use crate::parser::SemanticParser;
+use crate::savepoint::read::Budget;
+use crate::savepoint::Limits;
 
 /// Schema version of the emitted `atlas.json`. Bump on breaking field changes.
 const ATLAS_VERSION: u32 = 1;
@@ -432,12 +435,32 @@ fn load_nodes(repo_root: &Path) -> (Vec<AstNode>, GraphSource, Option<u64>) {
         return (scanned, GraphSource::Worktree, None);
     }
 
-    // Fallback: newest checkpoint (may be path-poor, but better than nothing).
+    // Fallback: newest checkpoint (may be path-poor, but better than nothing),
+    // read a file at a time and no further than the graph read limit.
     if let Ok(repo) = git2::Repository::open(repo_root) {
-        if let Ok(Some(newest)) = CheckpointStore::latest_checkpoint(&repo) {
-            if !newest.ast_nodes.is_empty() {
-                let staleness = newest.age_secs();
-                return (newest.ast_nodes, GraphSource::Checkpoint, Some(staleness));
+        if let Some(newest) = CheckpointStore::latest_save_point(&repo) {
+            let budget = Budget::new(Limits {
+                max_piece_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+                max_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+                deadline: None,
+                skip_oversized: true,
+            });
+            let mut nodes: Vec<AstNode> = Vec::new();
+            let read = newest.nodes::<AstNode>(&budget, &mut |node| {
+                nodes.push(node);
+                NodeFlow::More
+            });
+            let written = match read {
+                Ok(header) => Some(header.written_at_ms()),
+                Err(_) => newest.header().ok().map(|h| h.written_at_ms()),
+            };
+            if let (Some(written), false) = (written, nodes.is_empty()) {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let staleness = now_ms.saturating_sub(written) / 1000;
+                return (nodes, GraphSource::Checkpoint, Some(staleness));
             }
         }
     }

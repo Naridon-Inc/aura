@@ -347,6 +347,16 @@ impl Brain for CliWrapperBrain {
         {
             Some(machine_id) => spawn_there(machine_id, &invocation, &agent_id).await?,
             None => {
+                // Only a CLI started here can reach this app to ask. Before
+                // the linked folders, whose flag takes a list and goes last.
+                if let Some(session_id) = request.permission_session.as_deref() {
+                    crate::permission_bridge::attach_chat(
+                        &agent_id,
+                        &mut invocation.args,
+                        session_id,
+                        &request.cwd,
+                    );
+                }
                 // The workspace's linked folders, through this CLI's own
                 // extra-directory flag. They are paths on this disk, so only a
                 // CLI started here gets them.
@@ -367,6 +377,8 @@ impl Brain for CliWrapperBrain {
 /// so a remote turn cannot drift into being parsed differently from a local one.
 struct Spawned {
     child: tokio::process::Child,
+    /// Armed from the spawn, so a turn dropped before it is read is ended too.
+    tree: crate::child_reaper::TreeGuard,
     /// What the engine is called, in a log line or a sentence.
     bin: String,
     /// Whether stdout is stream-json (parsed) or a terminal transcript (read
@@ -403,25 +415,22 @@ fn spawn_here(
         // user's HOME so an unguarded spawn never inherits the desktop app's
         // own launch dir (in a dev build, Aura's `src-tauri` tree).
         .current_dir(crate::spawn_dir::safe_spawn_dir(cwd))
-        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
     for (k, v) in &invocation.env {
         cmd.env(k, v);
     }
 
-    // Its own process group, so stopping this turn can reach whatever the
-    // CLI itself started — a tool call's shell, a language server. Without
-    // it we can only signal the CLI, and its children outlive us as
-    // orphans that keep running and keep costing money.
-    crate::child_reaper::own_process_group(&mut cmd);
-
-    let child = cmd.spawn().map_err(|e| BrainError::Process {
-        message: format!("spawn {}: {e}", invocation.bin),
-    })?;
+    // Its own process group and no kill-on-drop: stopping this turn signals
+    // what the CLI started, and gives the CLI a moment to end the commands it
+    // runs in groups of their own. See `turn_stop`.
+    let (child, tree) =
+        super::turn_stop::spawn_cli(&mut cmd).map_err(|e| BrainError::Process {
+            message: format!("spawn {}: {e}", invocation.bin),
+        })?;
     Ok(Spawned {
         child,
+        tree,
         bin: invocation.bin.clone(),
         stream_json: invocation.stdout_is_stream_json,
         transcript: super::plain_cli_transcript::PlainCliTranscript::for_engine(agent_id),
@@ -467,8 +476,10 @@ async fn spawn_there(
     // stdin now is end-of-file on the far side, exactly what `Stdio::null`
     // gives the local arm.
     drop(child.stdin.take());
+    let tree = crate::child_reaper::TreeGuard::new(child.id());
     Ok(Spawned {
         child,
+        tree,
         bin: bin.clone(),
         stream_json: invocation.stdout_is_stream_json,
         transcript: super::plain_cli_transcript::PlainCliTranscript::for_engine(agent_id),
@@ -530,6 +541,7 @@ fn is_env_name(k: &str) -> bool {
 fn read_turn(spawned: Spawned) -> BoxStream<'static, Result<ChatChunk, BrainError>> {
     let Spawned {
         mut child,
+        tree,
         bin,
         stream_json,
         mut transcript,
@@ -544,11 +556,10 @@ fn read_turn(spawned: Spawned) -> BoxStream<'static, Result<ChatChunk, BrainErro
         })?;
         // RAII guard ensures the child is reaped whether the stream
         // is consumed to completion or dropped early (cancel-safe).
-        // `kill_on_drop` alone only signals the CLI process; the guard
-        // takes its whole group, and is declared after `child` so it runs
-        // first on unwind — group signal, then tokio's own kill.
+        // The guard asks the whole group to exit and kills it after a grace
+        // period. Declared after `child`, so it signals before that is dropped.
         let mut child = child;
-        let mut tree = crate::child_reaper::TreeGuard::new(child.id());
+        let mut tree = tree;
         let mut reader = BufReader::new(stdout).lines();
         let mut block_idx: usize = 0;
         let mut any_text = false;
@@ -834,6 +845,7 @@ mod tests {
             output_style: None, // AURA-1296
             machine_id: None,
             linked_dirs: Vec::new(),
+            permission_session: None,
         };
         let prompt = CliWrapperBrain::build_prompt(&req);
         assert!(prompt.starts_with("You are a coordinator."));
@@ -956,8 +968,10 @@ mod tests {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         crate::child_reaper::own_process_group(&mut cmd);
+        let child = cmd.spawn().expect("spawn sh");
         let spawned = Spawned {
-            child: cmd.spawn().expect("spawn sh"),
+            tree: crate::child_reaper::TreeGuard::new(child.id()),
+            child,
             bin: "opencode".into(),
             stream_json: false,
             transcript: super::super::plain_cli_transcript::PlainCliTranscript::for_engine(

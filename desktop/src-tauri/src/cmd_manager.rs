@@ -1298,9 +1298,26 @@ pub async fn manager_pause(
 pub async fn manager_cancel(
     app: AppHandle,
     runtime: State<'_, ManagerRuntime>,
+    native: State<'_, crate::cmd_brain_chat::BrainStreamRegistry>,
     session_id: String,
 ) -> Result<(), String> {
+    // Until this returns, a new turn for the session waits.
+    let _stopping = brain::turn_stop::stopping(&session_id).await;
+    // First, and waited for: once the live entry below is dropped the next
+    // send reloads from disk, and a turn still running would save over it.
+    // Both routes, since a view that remounted can't tell which one is running.
+    let stopped = brain::turn_stop::stop(&session_id).await;
+    native.cancel_and_wait(&session_id).await;
     mutate(&runtime, &session_id, |s| {
+        if stopped {
+            // A tool call with no result fails the next request, and a CLI
+            // question has nobody left to take the answer.
+            s.pending_assistant_blocks = None;
+            s.pending_tool_results = None;
+            if s.pending_question.as_ref().is_some_and(|q| q.from_cli) {
+                s.pending_question = None;
+            }
+        }
         s.status = ManagerStatus::Cancelled;
         s.push_ribbon(RibbonEvent::Cancelled);
     })
@@ -1308,6 +1325,11 @@ pub async fn manager_cancel(
     save_and_kick(&app, &runtime, &session_id).await;
     // Drop the live entry; the loop sees Cancelled status and exits.
     runtime.sessions.lock().unwrap().remove(&session_id);
+    // Said on every Stop, and last: a stopped turn can't announce its own end,
+    // and whoever redirected it sends on hearing this.
+    let channel = format!("manager-stream:{session_id}");
+    let _ = app.emit(&channel, &brain::StreamDelta::Stopped);
+    let _ = app.emit(&channel, &brain::StreamDelta::Done);
     Ok(())
 }
 
@@ -1675,6 +1697,7 @@ async fn manager_chat_impl(
     attachments: Vec<crate::manager::ChatAttachment>,
     push_to_cloud: bool,
 ) -> Result<(), String> {
+    let starting = brain::turn_stop::starting(&session_id).await;
     let pushed_message = message.clone();
     // Grab the new user turn's index + project root in the same lock pass as
     // the append, so we can record a per-turn git baseline (the full
@@ -1725,24 +1748,7 @@ async fn manager_chat_impl(
         crate::cloud_session_sync::spawn_push_message(session_id.clone(), "user", pushed_message);
     }
 
-    let state = {
-        let lock = runtime.sessions.lock().unwrap();
-        let live = lock
-            .get(&session_id)
-            .ok_or_else(|| format!("session {session_id} not running"))?;
-        live.state.clone()
-    };
-    let app_handle = app.clone();
-    let sid = session_id.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = brain::run_turn(app_handle.clone(), sid.clone(), state).await {
-            let _ = app_handle.emit(
-                &format!("manager-stream:{sid}"),
-                &brain::StreamDelta::Error { message: e },
-            );
-        }
-    });
-    Ok(())
+    start_turn(&app, &runtime, &session_id, starting)
 }
 
 /// Edit a previous user turn and resend from that point.
@@ -1765,6 +1771,7 @@ pub async fn manager_chat_edit_resend(
     message: String,
     restore_code: bool,
 ) -> Result<(), String> {
+    let starting = brain::turn_stop::starting(&session_id).await;
     // Snapshot the project root in one lock pass. Validate the turn index
     // up front so an out-of-bounds edit fails before we touch the tree.
     let project_root = mutate_take(&runtime, &session_id, |s| {
@@ -1837,24 +1844,7 @@ pub async fn manager_chat_edit_resend(
             }),
         );
     }
-    let state = {
-        let lock = runtime.sessions.lock().unwrap();
-        let live = lock
-            .get(&session_id)
-            .ok_or_else(|| format!("session {session_id} not running"))?;
-        live.state.clone()
-    };
-    let app_handle = app.clone();
-    let sid = session_id.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = brain::run_turn(app_handle.clone(), sid.clone(), state).await {
-            let _ = app_handle.emit(
-                &format!("manager-stream:{sid}"),
-                &brain::StreamDelta::Error { message: e },
-            );
-        }
-    });
-    Ok(())
+    start_turn(&app, &runtime, &session_id, starting)
 }
 
 /// Per-turn git baseline sidecar. Records the commit SHA that captures the
@@ -3301,7 +3291,6 @@ fn log_dispatch_intent(
     project_root: &str,
     agent_label: &str,
     task_id: usize,
-    description: &str,
     zones: &[String],
     a2a_task_id: Option<&str>,
 ) {
@@ -3312,7 +3301,9 @@ fn log_dispatch_intent(
     let path = dir.join("intent_log.jsonl");
     let entry = serde_json::json!({
         "agent_id": agent_label,
-        "intent": format!("Manager dispatch: {description}"),
+        // The task's text can quote what the person typed, and this log is
+        // committed with the repo: the ids link to it, the row doesn't copy it.
+        "intent": format!("Manager dispatch: task {task_id}; no reason was stated"),
         "task_id": task_id,
         "a2a_task_id": a2a_task_id,
         "zones": zones,
@@ -3346,6 +3337,7 @@ pub async fn manager_answer_question(
     question_id: String,
     answer: String,
 ) -> Result<(), String> {
+    let starting = brain::turn_stop::starting(&session_id).await;
     let consumed: PendingQuestion = mutate_take(&runtime, &session_id, |s| {
         let pq = s.pending_question.take();
         if let Some(ref q) = pq {
@@ -3421,24 +3413,7 @@ pub async fn manager_answer_question(
     }
 
     // Anthropic API path — re-spawn the brain to resume the tool loop.
-    let state = {
-        let lock = runtime.sessions.lock().unwrap();
-        let live = lock
-            .get(&session_id)
-            .ok_or_else(|| format!("session {session_id} not running"))?;
-        live.state.clone()
-    };
-    let app_handle = app.clone();
-    let sid = session_id.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = brain::run_turn(app_handle.clone(), sid.clone(), state).await {
-            let _ = app_handle.emit(
-                &format!("manager-stream:{sid}"),
-                &brain::StreamDelta::Error { message: e },
-            );
-        }
-    });
-    Ok(())
+    start_turn(&app, &runtime, &session_id, starting)
 }
 
 /// Replace the session's task list with a freshly-decomposed plan.
@@ -3678,6 +3653,36 @@ where
     let out = f(&mut s);
     s.touch();
     Ok(out)
+}
+
+/// Run one chat turn where `manager_cancel` can end it, unless it already did
+/// while the turn was being prepared.
+fn start_turn(
+    app: &AppHandle,
+    runtime: &State<'_, ManagerRuntime>,
+    session_id: &str,
+    starting: brain::turn_stop::Starting,
+) -> Result<(), String> {
+    let live = runtime.sessions.lock().unwrap().get(session_id).map(|live| live.state.clone());
+    let Some(state) = live else {
+        // Stop drops the live entry: nothing to run, and nothing went wrong.
+        return if starting.stopped() {
+            Ok(())
+        } else {
+            Err(format!("session {session_id} not running"))
+        };
+    };
+    let app = app.clone();
+    let sid = session_id.to_string();
+    starting.run(async move {
+        if let Err(e) = brain::run_turn(app.clone(), sid.clone(), state).await {
+            let _ = app.emit(
+                &format!("manager-stream:{sid}"),
+                &brain::StreamDelta::Error { message: e },
+            );
+        }
+    });
+    Ok(())
 }
 
 async fn save_and_kick(
@@ -3954,7 +3959,6 @@ async fn spawn_task(
         &project_root,
         &claim_label,
         task_id,
-        &description,
         &zones,
         a2a_task_id_for_intent.as_deref(),
     );

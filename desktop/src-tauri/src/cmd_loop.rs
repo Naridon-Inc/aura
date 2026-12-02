@@ -1507,6 +1507,7 @@ pub async fn loop_plan_goal(repo_root: String, goal: String) -> Result<PlanGoalR
         long_context: false,
         approval: None,
         output_style: None, // AURA-1296
+        permission_session: None,
     };
     let raw = plan_collect(request).await?;
 
@@ -1832,6 +1833,7 @@ pub async fn loop_plan_order(repo_root: String) -> Result<PlanOrderResult, Strin
             long_context: false,
             approval: None,
             output_style: None, // AURA-1296
+            permission_session: None,
         };
         requests.push((ci, request));
     }
@@ -1946,6 +1948,7 @@ pub async fn loop_plan_order(repo_root: String) -> Result<PlanOrderResult, Strin
             long_context: false,
             approval: None,
             output_style: None, // AURA-1296
+            permission_session: None,
         };
         if let Ok(text) = plan_collect(request).await {
             let objs = parse_objectives(&text);

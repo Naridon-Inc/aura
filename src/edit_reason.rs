@@ -84,7 +84,9 @@ fn load(repo_root: &Path) -> BTreeMap<String, Reason> {
     };
     let mut map: BTreeMap<String, Reason> = serde_json::from_str(&text).unwrap_or_default();
     let cutoff = now().saturating_sub(TTL);
-    map.retain(|_, r| r.at >= cutoff);
+    // An older proxy parked the prompt here as `asked: …`. Claimed, it would
+    // become the text of a logged row.
+    map.retain(|_, r| r.at >= cutoff && !crate::text_policy::is_copied(&r.why));
     map
 }
 
@@ -108,10 +110,11 @@ fn save(repo_root: &Path, map: &BTreeMap<String, Reason>) {
 /// Park the reason an agent gave for touching a file.
 ///
 /// Re-stating a reason for the same file replaces the previous one: the newest
-/// statement is the one describing the edit that is about to happen.
+/// statement is the one describing the edit that is about to happen. Copied
+/// prompt text is no reason and is not parked.
 pub fn record(repo_root: &Path, file: &str, why: &str, session: Option<&str>) {
     let why = why.trim();
-    if why.is_empty() {
+    if why.is_empty() || crate::text_policy::is_copied(why) {
         return;
     }
     let mut map = load(repo_root);
@@ -222,6 +225,22 @@ mod tests {
         record(dir.path(), "src/main.rs", "   ", None);
         assert!(take(dir.path(), "src/main.rs").is_none());
         assert!(pending(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_can_neither_be_parked_nor_claimed_as_a_reason() {
+        let dir = repo();
+        record(dir.path(), "src/main.rs", "asked: FAKE7731", None);
+        assert!(pending(dir.path()).is_empty(), "an older proxy still passes it");
+
+        let parked = BTreeMap::from([(
+            "src/main.rs".to_string(),
+            Reason { why: "asked: FAKE7731".into(), at: now(), session: None },
+        )]);
+        save(dir.path(), &parked);
+        assert!(take(dir.path(), "src/main.rs").is_none(), "parked before the update");
+        let left = std::fs::read_to_string(store_path(dir.path())).unwrap();
+        assert!(!left.contains("FAKE7731"), "and gone from the store: {left}");
     }
 
     #[test]

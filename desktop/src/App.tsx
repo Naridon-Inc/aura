@@ -106,6 +106,7 @@ import { CallStatusPill } from "./components/nav/CallStatusPill";
 import { HeaderAlerts } from "./components/nav/HeaderAlerts";
 import { HeaderBranch } from "./components/nav/HeaderBranch";
 import { CliVersionChip } from "./components/nav/CliVersionChip";
+import { AuraUsageChip } from "./components/nav/AuraUsageChip";
 import { ClaudeUsageRing } from "./components/manager/chat/ClaudeUsageRing";
 import { managerBootCommand } from "./lib/managerBoot";
 import { refreshPluginContributes } from "./lib/pluginContributesStore";
@@ -267,9 +268,10 @@ import {
   type IntentVerdict,
   type ReasoningEffort,
   type StrictModeInfo,
-  type UsageSummary,
 } from "./lib/api";
+import { PROMPT_SENT_TEXT } from "./lib/sessionMeta";
 import { resumeCwdOf } from "./lib/agentSessionScope";
+import { sameDiffStats } from "./lib/pollUnchanged";
 import { fetchManagerList } from "./lib/managerCache";
 import { fetchPrList } from "./lib/prsCache";
 import {
@@ -312,7 +314,8 @@ import { CloudTeamHost } from "./components/cloudplace/CloudTeamHost";
 import { UpdateToast } from "./components/UpdateToast";
 import { ShellNotices } from "./components/nav/ShellNotices";
 import { InstallLocationNotice } from "./components/nav/InstallLocationNotice";
-import { useDocumentVisibility } from "./lib/useDocumentVisibility";
+import { periodFor, useAppActivity } from "./lib/appActivity";
+import { useGovernorFocus } from "./lib/useGovernorFocus";
 import { relativeAgeFromDelta } from "./lib/relativeTime";
 import { titleCaseName } from "@shared/textCase";
 import { truncate } from "./lib/truncate";
@@ -1490,14 +1493,6 @@ function App({ bootRootOverride, bootPlaceOverride }: AppProps = {}) {
     | "generic"
     | null
   >(null);
-  const [, setUsage] = useState<UsageSummary>({
-    tokens_in: 0,
-    tokens_out: 0,
-    cost_usd: 0,
-    calls: 0,
-    model: "",
-  });
-  const [, setIntentsToday] = useState(0);
   const [auditUnacked, setAuditUnacked] = useState(0);
   // AURA-1298 — the level lives in `lib/zoomStore` so the Appearance pane's
   // zoom control and ⌘+/⌘− move the same number. Same tuple as before.
@@ -1510,6 +1505,14 @@ function App({ bootRootOverride, bootPlaceOverride }: AppProps = {}) {
     error: null,
   });
   const editor = useEditorStore();
+  // What this window shows, so a strained Mac never slows the agents the
+  // person is looking at: the open workspace, and the tab in front when it
+  // belongs to another project.
+  useGovernorFocus([
+    project?.root,
+    editor.agentTabs.find((t) => t.sessionId === editor.activeAgentId)?.repoRoot,
+    editor.terminalTabs.find((t) => t.termId === editor.activeTermId)?.cwd,
+  ]);
   // Store-backed bottom-panel open state (persisted + workspace-scoped).
   const terminalOpen = editor.terminalPanelOpen;
   // The terminal panel is the lower half of the right column, so with that
@@ -1523,13 +1526,15 @@ function App({ bootRootOverride, bootPlaceOverride }: AppProps = {}) {
     }
     editor.toggleTerminalPanel();
   };
-  // Always-current editor handle — useEditorStore() returns a fresh
-  // object each render, but its mutators (openManager, …) are stable
-  // module-level fns. A ref lets the []-dep callbacks below call the
-  // latest handle without re-subscribing on every render.
+  // Always-current editor handle — useEditorStore() returns a new object
+  // each time the store changes, but its mutators (openManager, …) are
+  // stable module-level fns. A ref lets the []-dep callbacks below call the
+  // latest handle without re-subscribing on every change.
   const editorRef = useRef(editor);
   editorRef.current = editor;
-  const windowVisible = useDocumentVisibility();
+  // The footer chips' reads (a git diff and six Aura reads each tick) follow
+  // the window: every 12s in use, slower behind another app, none hidden.
+  const footerEvery = periodFor(useAppActivity(), 12000);
 
   // PRs live in the right rail's PRs tab in ADE (one home). The center
   // InboxPane is legacy-only now, but a workspace snapshot saved before
@@ -2370,7 +2375,8 @@ function App({ bootRootOverride, bootPlaceOverride }: AppProps = {}) {
           return;
         }
         // Option 2 (implicit intent): if the user is sending a real
-        // prompt to a coding agent, log it as an intent now with
+        // prompt to a coding agent, log that it was sent, never what it
+        // says (the log is committed with the repo), with
         // source="agent_prompt" + an empty changeset. The agent's
         // subsequent Edit/Write/MultiEdit tool_uses (in agentStreamStore
         // or agentPtyStore) call `aura_intent_attribute` to bind the
@@ -2378,7 +2384,7 @@ function App({ bootRootOverride, bootPlaceOverride }: AppProps = {}) {
         // session never has orphan changes at Save & Sync time.
         if (prompt.trim() && agentId !== "aura-manager") {
           api
-            .auraLogIntent(root, prompt.trim(), agentId, {
+            .auraLogIntent(root, PROMPT_SENT_TEXT, agentId, {
               files: [],
               source: "agent_prompt",
             })
@@ -2690,7 +2696,9 @@ function App({ bootRootOverride, bootPlaceOverride }: AppProps = {}) {
       cancelled = true;
       if (unlisten) unlisten();
     };
-  }, [editor]);
+    // The mutator is a stable module function: registered once, not again on
+    // every editor change — each re-register left a gap a bell could fall in.
+  }, [editor.markAgentAttention]);
 
   // Let a coding agent running in a tab drive the editor: open a file, and
   // — the one that matters — put a change it wants to make in front of you
@@ -4124,25 +4132,25 @@ function App({ bootRootOverride, bootPlaceOverride }: AppProps = {}) {
         // that failed must leave the last known number alone — `catch(() => [])`
         // published a zero, so one failed tick could take a paused risky
         // action off the footer and tell you there was nothing to look at.
-        const [stats, impacts, conflicts, astConflicts, usageSum, intentCount, auditCount] =
+        // Usage and today's intent count used to be read here too, a full read
+        // of a growing log each, into state nothing on screen showed.
+        const [stats, impacts, conflicts, astConflicts, auditCount] =
           await Promise.all([
             // The checkout in front: the machine's when one is focused.
             placeDiffStats(project!.root, sinceBase).catch(() => null),
             fetchImpacts(project!.root).catch(() => null),
             fetchConflicts(project!.root).catch(() => null),
             fetchAstConflicts(project!.root).catch(() => null),
-            api.auraUsageSummary(project!.root).catch(() => null),
-            api.auraCountIntentsToday(project!.root).catch(() => null),
             api.auraCountAuditUnacked(project!.root).catch(() => null),
           ]);
         if (cancelled) return;
-        if (stats) setDiffStats(stats);
+        // A fresh object every tick re-rendered the whole app for a diff that
+        // hadn't moved; keep the one on screen while it says the same.
+        if (stats) setDiffStats((prev) => (sameDiffStats(prev, stats) ? prev : stats));
         if (impacts) setImpactsCount(impacts.length);
         if (conflicts) setConflictsCount(conflicts.length);
         if (astConflicts)
           setAstConflictsOpen(astConflicts.filter((c) => c.resolved_at === null).length);
-        if (usageSum) setUsage(usageSum);
-        if (intentCount !== null) setIntentsToday(intentCount);
         if (auditCount !== null) setAuditUnacked(auditCount);
       } catch {
         /* swallow — these chips are best-effort */
@@ -4151,16 +4159,16 @@ function App({ bootRootOverride, bootPlaceOverride }: AppProps = {}) {
       }
     }
     tick();
-    if (!windowVisible) return () => { cancelled = true; };
+    if (footerEvery === null) return () => { cancelled = true; };
     const onGitChanged = () => void tick();
     window.addEventListener("aura:git-changed", onGitChanged);
-    const id = window.setInterval(tick, 12000);
+    const id = window.setInterval(tick, footerEvery);
     return () => {
       cancelled = true;
       window.clearInterval(id);
       window.removeEventListener("aura:git-changed", onGitChanged);
     };
-  }, [project, windowVisible, remotePlaces.focusedKey]);
+  }, [project, footerEvery, remotePlaces.focusedKey]);
 
   // Task #229 — one-shot Aura CLI version check on shell startup. The
   // chip popover wires `onRefreshCliVersion` to `refreshCliVersion`
@@ -5044,6 +5052,9 @@ function App({ bootRootOverride, bootPlaceOverride }: AppProps = {}) {
                             }}
                         />
                       )}
+                      {/* What Aura is using on this computer, beside Strict, so
+                          a slow Mac and the job behind it are one glance away. */}
+                      <AuraUsageChip root={project.root} />
                       {/* The checkout's branch — the machine's when one is in
                           front, since the switcher reads through `lib/place`. */}
                       <HeaderBranch

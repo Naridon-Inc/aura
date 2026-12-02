@@ -23,8 +23,11 @@
 //! actually touched. A question about a file usually has an answer in one and
 //! corroboration in the other.
 
+use serde::Deserialize;
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use crate::checkpoint::CheckpointData;
 use crate::intent_query::IntentRow;
 
@@ -101,17 +104,127 @@ impl Hit {
     }
 }
 
+/// The parts of a checkpoint a question is scored against: who wrote it, what
+/// it says, when, and the files and symbols its nodes name. Read from a note
+/// without building the rest of each node — bodies, signatures, dependencies —
+/// which is most of a checkpoint's weight.
+#[derive(Debug, Clone)]
+pub struct CheckpointRecord {
+    pub agent_id: String,
+    pub intent: String,
+    pub written_at_ms: u64,
+    pub nodes: Vec<NodeRef>,
+}
+
+/// A node, as far as a question can name it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NodeRef {
+    #[serde(default)]
+    pub identifier: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+impl CheckpointRecord {
+    #[cfg(test)]
+    pub fn of(cp: &CheckpointData) -> Self {
+        CheckpointRecord {
+            agent_id: cp.agent_id.clone(),
+            intent: cp.intent.clone(),
+            written_at_ms: cp.written_at_ms(),
+            nodes: cp
+                .ast_nodes
+                .iter()
+                .map(|n| NodeRef { identifier: n.identifier.clone(), file_path: n.file_path.clone() })
+                .collect(),
+        }
+    }
+
+    /// Read one legacy note. Fails on exactly the notes a whole parse rejects
+    /// for their header; a node is read only as far as its name and file.
+    #[cfg(test)]
+    pub fn from_note(bytes: &[u8]) -> serde_json::Result<Self> {
+        let mut nodes = Vec::new();
+        let header = crate::checkpoint_stream::nodes_from_slice::<NodeRef>(bytes, |n| {
+            nodes.push(n);
+            crate::checkpoint_stream::NodeFlow::More
+        })?;
+        Ok(CheckpointRecord {
+            written_at_ms: header.written_at_ms(),
+            agent_id: header.agent_id,
+            intent: header.intent,
+            nodes,
+        })
+    }
+
+    /// Read one checkpoint as the store walk hands it over.
+    ///
+    /// A save point built on an earlier one is read for the files it changed,
+    /// which is what it is a statement about; a file it removed is named by
+    /// its path alone. A legacy note, or a save point built from nothing, is
+    /// read whole, as every note always was.
+    pub fn from_walk(note: &crate::checkpoint_walk::Note<'_, '_>) -> Result<Self, crate::savepoint::ReadError> {
+        let mut nodes = Vec::new();
+        let header = match note.point.changes()? {
+            Some(changes) => {
+                for change in changes {
+                    match change.new {
+                        Some(piece) => nodes.extend(note.point.piece_nodes::<NodeRef>(note.budget, piece)?),
+                        None => nodes.push(NodeRef { identifier: None, file_path: Some(change.path) }),
+                    }
+                }
+                note.header()?
+            }
+            None => note.nodes::<NodeRef>(&mut |n| {
+                nodes.push(n);
+                crate::checkpoint_stream::NodeFlow::More
+            })?,
+        };
+        Ok(CheckpointRecord {
+            written_at_ms: header.written_at_ms(),
+            agent_id: header.agent_id,
+            intent: header.intent,
+            nodes,
+        })
+    }
+}
+
+/// The checkpoints read for a question, and how many the store holds.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointsRead {
+    pub records: Vec<CheckpointRecord>,
+    /// Checkpoints in the store, read or not.
+    pub in_store: usize,
+    /// Why some were not read, when some were not.
+    pub partial: Option<String>,
+}
+
 /// What was actually searched. Carried on every answer so the empty case can
 /// say something true instead of guessing why it is empty.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Corpus {
     pub intents: usize,
+    /// Checkpoints searched.
     pub checkpoints: usize,
+    /// Checkpoints in the store. More than `checkpoints` when some could not
+    /// be read within the limits; `partial` then says why.
+    pub checkpoints_in_store: usize,
+    pub partial: Option<String>,
 }
 
 impl Corpus {
-    pub fn is_empty(self) -> bool {
-        self.intents == 0 && self.checkpoints == 0
+    pub fn is_empty(&self) -> bool {
+        self.intents == 0 && self.checkpoints_in_store == 0
+    }
+
+    /// "12 checkpoints", or "9 of 12 checkpoints" when not all were read.
+    pub fn checkpoints_phrase(&self) -> String {
+        let noun = if self.checkpoints_in_store == 1 { "checkpoint" } else { "checkpoints" };
+        if self.checkpoints == self.checkpoints_in_store {
+            format!("{} {}", self.checkpoints, noun)
+        } else {
+            format!("{} of {} {}", self.checkpoints, self.checkpoints_in_store, noun)
+        }
     }
 }
 
@@ -154,11 +267,11 @@ impl Answer {
                     .to_string()
             }
             Verdict::NoMatch => format!(
-                "Searched {} intent{} and {} checkpoint{}. None of them is about that.",
+                "Searched {} intent{} and {}. None of them is about that.{}",
                 self.corpus.intents,
                 if self.corpus.intents == 1 { "" } else { "s" },
-                self.corpus.checkpoints,
-                if self.corpus.checkpoints == 1 { "" } else { "s" },
+                self.corpus.checkpoints_phrase(),
+                self.corpus.partial.as_deref().map(|p| format!(" {p}")).unwrap_or_default(),
             ),
         }
     }
@@ -174,6 +287,8 @@ impl Answer {
             "searched": {
                 "intents": self.corpus.intents,
                 "checkpoints": self.corpus.checkpoints,
+                "checkpoints_in_store": self.corpus.checkpoints_in_store,
+                "partial": self.corpus.partial,
             },
             "hits": self.hits.iter().map(Hit::to_json).collect::<Vec<_>>(),
         })
@@ -471,9 +586,9 @@ pub fn score_intent(row: &IntentRow, q: &Query) -> Option<Hit> {
 /// them, and it names every file in the repository perfectly. Weighting by
 /// specificity is what stops that snapshot from being returned as the answer
 /// to every question — the exact behaviour the audit caught.
-pub fn specificity(cp: &CheckpointData) -> f32 {
+pub fn specificity(cp: &CheckpointRecord) -> f32 {
     let mut files: Vec<&str> = cp
-        .ast_nodes
+        .nodes
         .iter()
         .filter_map(|n| n.file_path.as_deref())
         .collect();
@@ -488,15 +603,15 @@ pub fn specificity(cp: &CheckpointData) -> f32 {
 
 /// Score one checkpoint. Its AST nodes carry the files and symbols it touched,
 /// which is stronger evidence than its prose and is checked first.
-pub fn score_checkpoint(cp: &CheckpointData, q: &Query) -> Option<Hit> {
-    let when = cp.written_at_ms() / 1000;
+pub fn score_checkpoint(cp: &CheckpointRecord, q: &Query) -> Option<Hit> {
+    let when = cp.written_at_ms / 1000;
     let text = &cp.intent;
     let focus = specificity(cp);
 
     let mut touched_file: Option<String> = None;
     let mut path_hits = 0usize;
     for asked in &q.paths {
-        let node_match = cp.ast_nodes.iter().find(|n| {
+        let node_match = cp.nodes.iter().find(|n| {
             n.file_path
                 .as_deref()
                 .map(|f| crate::why::paths_match(f, asked))
@@ -526,7 +641,7 @@ pub fn score_checkpoint(cp: &CheckpointData, q: &Query) -> Option<Hit> {
     let mut sym_hits = 0usize;
     let mut sym_file: Option<String> = None;
     for asked in &q.symbols {
-        let node_match = cp.ast_nodes.iter().find(|n| {
+        let node_match = cp.nodes.iter().find(|n| {
             n.identifier
                 .as_deref()
                 .map(|i| i.eq_ignore_ascii_case(asked))
@@ -590,7 +705,7 @@ pub fn rank(mut hits: Vec<Hit>) -> Vec<Hit> {
 
 /// The newest records from both stores, for a caller who asked for "recent"
 /// rather than about anything in particular.
-fn most_recent(rows: &[IntentRow], checkpoints: &[CheckpointData], limit: usize) -> Vec<Hit> {
+fn most_recent(rows: &[IntentRow], checkpoints: &[CheckpointRecord], limit: usize) -> Vec<Hit> {
     let mut hits: Vec<Hit> = rows
         .iter()
         .map(|r| Hit {
@@ -605,7 +720,7 @@ fn most_recent(rows: &[IntentRow], checkpoints: &[CheckpointData], limit: usize)
         .chain(checkpoints.iter().map(|c| Hit {
             tier: Tier::Words,
             score: 0.0,
-            when: c.written_at_ms() / 1000,
+            when: c.written_at_ms / 1000,
             who: c.agent_id.clone(),
             what: c.intent.clone(),
             file: None,
@@ -624,12 +739,14 @@ fn most_recent(rows: &[IntentRow], checkpoints: &[CheckpointData], limit: usize)
 pub fn answer(
     question: &str,
     rows: &[IntentRow],
-    checkpoints: &[CheckpointData],
+    checkpoints: &[CheckpointRecord],
     limit: usize,
 ) -> Answer {
     let corpus = Corpus {
         intents: rows.len(),
         checkpoints: checkpoints.len(),
+        checkpoints_in_store: checkpoints.len(),
+        partial: None,
     };
     let q = parse_question(question);
 
@@ -652,6 +769,15 @@ pub fn answer(
         hits,
         corpus,
     }
+}
+
+/// [`answer`] over checkpoints read from the store, which says how many it
+/// holds and why any were left unread.
+pub fn answer_from(question: &str, rows: &[IntentRow], read: &CheckpointsRead, limit: usize) -> Answer {
+    let mut a = answer(question, rows, &read.records, limit);
+    a.corpus.checkpoints_in_store = read.in_store.max(read.records.len());
+    a.corpus.partial = read.partial.clone();
+    a
 }
 
 #[cfg(test)]
@@ -720,8 +846,8 @@ mod tests {
         }
     }
 
-    fn checkpoint(ms: u64, text: &str, nodes: Vec<AstNode>) -> CheckpointData {
-        CheckpointData {
+    fn checkpoint(ms: u64, text: &str, nodes: Vec<AstNode>) -> CheckpointRecord {
+        CheckpointRecord::of(&CheckpointData {
             id: format!("cp-{ms}"),
             agent_id: "claude".into(),
             intent: text.into(),
@@ -732,7 +858,7 @@ mod tests {
             env_fingerprint: None,
             file_oids: Default::default(),
             scope: None,
-        }
+        })
     }
 
     #[test]
@@ -997,6 +1123,79 @@ mod tests {
         // even though both are evidence.
         assert_eq!(a.hits[0].store, Store::Checkpoint);
     }
+
+    fn shape(r: &CheckpointRecord) -> (String, String, u64, Vec<(Option<String>, Option<String>)>) {
+        (
+            r.agent_id.clone(),
+            r.intent.clone(),
+            r.written_at_ms,
+            r.nodes.iter().map(|n| (n.identifier.clone(), n.file_path.clone())).collect(),
+        )
+    }
+
+    fn full(ms: u64, text: &str, nodes: Vec<AstNode>) -> CheckpointData {
+        CheckpointData {
+            id: format!("cp-{ms}"),
+            agent_id: "claude".into(),
+            intent: text.into(),
+            ast_nodes: nodes,
+            timestamp: ms,
+            intent_vector: None,
+            intent_vector_model: None,
+            env_fingerprint: None,
+            file_oids: Default::default(),
+            scope: None,
+        }
+    }
+
+    #[test]
+    fn a_record_read_from_a_note_is_the_record_of_the_parsed_checkpoint() {
+        let cp = full(
+            1_700_000_000_000,
+            "Refactor parse_tree",
+            vec![node("aura-cli/src/build_verify.rs", "parse_tree"), node("aura-cli/src/other.rs", "other")],
+        );
+        let bytes = serde_json::to_vec(&cp).unwrap();
+        let streamed = CheckpointRecord::from_note(&bytes).unwrap();
+        assert_eq!(shape(&streamed), shape(&CheckpointRecord::of(&cp)));
+        assert!(CheckpointRecord::from_note(b"{\"id\":\"only\"}").is_err());
+    }
+
+    #[test]
+    fn a_store_read_in_part_says_how_much_was_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let sig = git2::Signature::new("t", "t@t", &git2::Time::new(1_700_000_000, 0)).unwrap();
+        let mut parent: Option<git2::Oid> = None;
+        let mut commits = Vec::new();
+        for i in 0..2 {
+            let mut tb = repo.treebuilder(None).unwrap();
+            tb.insert("f", repo.blob(format!("{i}").as_bytes()).unwrap(), 0o100644).unwrap();
+            let tree = repo.find_tree(tb.write().unwrap()).unwrap();
+            let parents: Vec<git2::Commit> = parent.map(|p| repo.find_commit(p).unwrap()).into_iter().collect();
+            let refs: Vec<&git2::Commit> = parents.iter().collect();
+            let c = repo.commit(Some("HEAD"), &sig, &sig, "c", &tree, &refs).unwrap();
+            parent = Some(c);
+            commits.push(c);
+        }
+        let cp = full(1_700_000_000_000, "Refactor parse_tree", vec![node("aura-cli/src/build_verify.rs", "parse_tree")]);
+        crate::checkpoint::CheckpointStore::add_note(&repo, &repo.find_commit(commits[0]).unwrap(), &cp).unwrap();
+        // Over the per-note limit: counted, skipped, never inflated.
+        let pad = "x".repeat(crate::checkpoint::CheckpointStore::GRAPH_NOTE_MAX_BYTES as usize + 1);
+        repo.note(&sig, &sig, Some(crate::checkpoint::CheckpointStore::NOTES_REF), commits[1], &pad, true).unwrap();
+
+        let read = read_checkpoints(&repo);
+        assert_eq!(read.records.len(), 1);
+        assert_eq!(read.in_store, 2);
+        let a = answer_from("why did build_verify.rs change", &[], &read, 5);
+        assert_eq!(a.hits.len(), 1);
+        assert_eq!(a.corpus.checkpoints_phrase(), "1 of 2 checkpoints");
+        assert!(a.corpus.partial.as_deref().unwrap().contains("over the per-note limit"));
+        assert_eq!(a.to_json()["searched"]["checkpoints_in_store"], 2);
+
+        let miss = answer_from("why did nothing_here.rs change", &[], &read, 5);
+        assert!(miss.empty_line().starts_with("Searched 0 intents and 1 of 2 checkpoints."), "{}", miss.empty_line());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,9 +1203,46 @@ mod tests {
 // above stays testable without a repository on disk.
 // ---------------------------------------------------------------------------
 
+/// How long `aura ask` may spend reading checkpoints, and how much it may
+/// inflate doing it. One note is in memory at a time; these bound the work.
+const ASK_READ_DEADLINE: Duration = Duration::from_secs(5);
+const ASK_READ_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Every checkpoint, newest first, as [`CheckpointRecord`]s, within
+/// [`ASK_READ_DEADLINE`] and [`ASK_READ_TOTAL_BYTES`]. A note over the
+/// per-note read limit is skipped and counted, and the rest are still read:
+/// the answer is a ranking, so an older checkpoint standing in for a newer
+/// one changes nothing it claims.
+pub fn read_checkpoints(repo: &git2::Repository) -> CheckpointsRead {
+    use crate::checkpoint::CheckpointStore;
+    use crate::checkpoint_walk::{walk_recent, Oversized, ReadBudget, Visit};
+    let budget = ReadBudget {
+        max_checkpoints: usize::MAX,
+        max_note_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+        max_total_bytes: ASK_READ_TOTAL_BYTES,
+        deadline: Some(Instant::now() + ASK_READ_DEADLINE),
+        oversized: Oversized::Skip,
+    };
+    let mut records = Vec::new();
+    let report = walk_recent(repo, CheckpointStore::NOTES_REF, &budget, |note| {
+        match CheckpointRecord::from_walk(note) {
+            Ok(r) => {
+                records.push(r);
+                Visit::Used
+            }
+            Err(_) => Visit::Unreadable,
+        }
+    });
+    CheckpointsRead {
+        in_store: report.total.saturating_sub(report.unreadable),
+        partial: report.shortfall(false),
+        records,
+    }
+}
+
 /// Read both local stores. Either one being unreadable is not an error — a
 /// repo with no checkpoints still has intents, and saying so is the point.
-pub fn read_stores() -> (Vec<IntentRow>, Vec<CheckpointData>) {
+pub fn read_stores() -> (Vec<IntentRow>, CheckpointsRead) {
     let root = crate::goals::discover_repo_root();
     let log = root
         .clone()
@@ -1018,7 +1254,7 @@ pub fn read_stores() -> (Vec<IntentRow>, Vec<CheckpointData>) {
         .as_deref()
         .and_then(|r| git2::Repository::discover(r).ok())
         .or_else(|| git2::Repository::discover(".").ok())
-        .and_then(|repo| crate::checkpoint::CheckpointStore::get_all_checkpoints(&repo).ok())
+        .map(|repo| read_checkpoints(&repo))
         .unwrap_or_default();
 
     (rows, checkpoints)
@@ -1048,7 +1284,7 @@ pub fn run(question: &str, json: bool, limit: usize) -> i32 {
     use colored::Colorize;
 
     let (rows, checkpoints) = read_stores();
-    let a = answer(question, &rows, &checkpoints, limit);
+    let a = answer_from(question, &rows, &checkpoints, limit);
 
     if json {
         println!("{}", a.to_json());
@@ -1084,11 +1320,15 @@ pub fn run(question: &str, json: bool, limit: usize) -> i32 {
         a.question.trim().italic()
     );
     println!(
-        "  {} {} intents, {} checkpoints\n",
+        "  {} {} intents, {}",
         "Searched:".dimmed(),
         a.corpus.intents,
-        a.corpus.checkpoints
+        a.corpus.checkpoints_phrase()
     );
+    if let Some(p) = &a.corpus.partial {
+        println!("  {}", p.dimmed());
+    }
+    println!();
 
     for hit in &a.hits {
         let where_ = hit.file.as_deref().unwrap_or("—");

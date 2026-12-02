@@ -41,6 +41,18 @@ export type ReleaseCta = "mobile-waitlist";
 // one shown after an update.
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: "0.20.12",
+    date: "November 2026",
+    title: "It asks before it acts",
+    highlights: [
+      "Aura's hooks no longer skip Claude's permission questions. In manager chat on this Mac they show up as Allow or Deny cards.",
+      "In manager chat on this Mac, Stop ends the turn and the commands it started.",
+      "Aura stops copying your prompts and commands into the log that's committed with your project. It can't remove what was already committed.",
+      "Aura does less work when it's behind another app or hidden.",
+      "See what Aura is using in the header, next to Strict.",
+    ],
+  },
+  {
     version: "0.20.11",
     date: "November 2026",
     title: "Add a computer with one line",

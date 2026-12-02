@@ -13,6 +13,7 @@
 // comments you wrote and tell it which of its own were already sent back.
 
 import { api } from "../api";
+import { pollWhileShown } from "../appActivity";
 import {
   listComments,
   subscribeComments,
@@ -203,7 +204,7 @@ function scheduleMirrors() {
 
 export const POLL_MS = 3000;
 
-const watchers = new Map<string, { count: number; timer: ReturnType<typeof setInterval> }>();
+const watchers = new Map<string, { count: number; stop: () => void }>();
 
 function tick(workspace: string) {
   syncAgentComments(workspace).catch(() => {
@@ -223,7 +224,8 @@ export function watchAgentComments(workspace: string): () => void {
   } else {
     tick(workspace);
     scheduleMirrors();
-    watchers.set(workspace, { count: 1, timer: setInterval(() => tick(workspace), POLL_MS) });
+    // Slower behind another app, not at all while the window is hidden.
+    watchers.set(workspace, { count: 1, stop: pollWhileShown(() => tick(workspace), POLL_MS) });
   }
   let stopped = false;
   return () => {
@@ -233,14 +235,14 @@ export function watchAgentComments(workspace: string): () => void {
     if (!cur) return;
     cur.count--;
     if (cur.count > 0) return;
-    clearInterval(cur.timer);
+    cur.stop();
     watchers.delete(workspace);
   };
 }
 
 /** Swap the disk for a test's and forget everything watched. Tests only. */
 export function resetAgentComments(next?: CommentFiles): void {
-  for (const w of watchers.values()) clearInterval(w.timer);
+  for (const w of watchers.values()) w.stop();
   for (const t of timers.values()) clearTimeout(t);
   watchers.clear();
   timers.clear();

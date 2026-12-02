@@ -20,7 +20,7 @@ import {
   useManagerSummaries,
   useManagerTurnsTick,
 } from "../../lib/managerStore";
-import { useDocumentVisibility } from "../../lib/useDocumentVisibility";
+import { periodFor, useAppActivity } from "../../lib/appActivity";
 import { AsciiSpinner } from "../ui/ascii-spinner";
 
 type Props = {
@@ -62,7 +62,7 @@ export function StatusPills({
     strict: false,
     captureOff: false,
   });
-  const visible = useDocumentVisibility();
+  const every = periodFor(useAppActivity(), 15000);
   // The poll reads its own last answer without re-arming the interval on
   // every state change — see the "keep the last good answer" note below.
   const stateRef = useRef(state);
@@ -125,22 +125,23 @@ export function StatusPills({
       );
     };
     poll();
-    // `settingsLoad` is a full settings.toml parse off disk — there is no
-    // reason to keep doing that behind a hidden window. The effect re-runs on
-    // `visible`, so coming back also refreshes immediately.
-    if (!visible) {
+    // `settingsLoad` is a full settings.toml parse off disk and the capture
+    // status asks git for the hooks folder — no reason to keep doing either
+    // behind a hidden window, and little behind another app. The effect
+    // re-runs when the pace changes, so coming back refreshes immediately.
+    if (every === null) {
       return () => {
         cancelled = true;
       };
     }
-    // A full settings.toml parse off disk per tick — settings change at
-    // human frequency, so 15s is plenty and a third of the old disk churn.
-    const id = window.setInterval(poll, 15000);
+    // Settings change at human frequency, so 15s is plenty and a third of
+    // the old disk churn.
+    const id = window.setInterval(poll, every);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [repoRoot, visible]);
+  }, [repoRoot, every]);
 
   return (
     <div className="flex items-center gap-1 text-text-3">

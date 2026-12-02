@@ -178,16 +178,22 @@ impl ContinuousTracker {
         if let Ok(file) = fs::File::open(intent_path) {
             let reader = BufReader::new(file);
             if let Some(last_line) = reader.lines().filter_map(|l| l.ok()).last() {
-                if let Ok(entry) = serde_json::from_str::<serde_json::Value>(&last_line) {
-                    let agent = entry["agent_id"].as_str().unwrap_or("unknown").to_string();
-                    let intent = entry["intent"].as_str().unwrap_or("").to_string();
-                    if !intent.is_empty() {
-                        return (agent, intent);
-                    }
+                if let Some(linked) = Self::linked_intent(&last_line) {
+                    return linked;
                 }
             }
         }
         ("Aura Continuous Daemon".to_string(), String::new())
+    }
+
+    /// Who and why, from a logged row. The reason lands in triggers,
+    /// checkpoints, events and a model prompt, all of which can leave the
+    /// machine, so only marked text links.
+    fn linked_intent(line: &str) -> Option<(String, String)> {
+        let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+        let intent = crate::text_policy::sendable_intent(&entry)?;
+        let agent = entry["agent_id"].as_str().unwrap_or("unknown");
+        Some((agent.to_string(), intent.to_string()))
     }
 
     fn handle_event(&self, event: Event) {
@@ -244,7 +250,7 @@ impl ContinuousTracker {
                     let trigger_label = if intent_ctx.is_empty() {
                         "watcher".to_string()
                     } else {
-                        format!("watcher:{}", &intent_ctx[..intent_ctx.len().min(100)])
+                        format!("watcher:{}", crate::text::clip(&intent_ctx, 100))
                     };
 
                     // Durable snapshot BEFORE processing — survives even without git commits
@@ -362,6 +368,7 @@ impl ContinuousTracker {
             repo: repo_name(),
             file_path: file_path.to_string(),
             changes,
+            text_checked: true,
         };
 
         if let Err(e) = LiveEventBuffer::append(&event) {
@@ -379,7 +386,7 @@ impl ContinuousTracker {
         let intent = if intent_ctx.is_empty() {
             format!("Auto-save: tracked {} semantic nodes.", ast_nodes.len())
         } else {
-            format!("Auto-save ({}): {} nodes.", &intent_ctx[..intent_ctx.len().min(80)], ast_nodes.len())
+            format!("Auto-save ({}): {} nodes.", crate::text::clip(&intent_ctx, 80), ast_nodes.len())
         };
 
         let id = Uuid::new_v4().to_string();
@@ -419,6 +426,16 @@ mod tests {
     use super::*;
     use std::sync::mpsc::sync_channel;
     use std::thread;
+
+    #[test]
+    fn only_marked_text_links_to_what_the_watcher_records() {
+        let mut row = serde_json::json!({"agent_id": "claude", "intent": "FAKE7731 what I typed"});
+        assert_eq!(ContinuousTracker::linked_intent(&row.to_string()), None);
+        row["intent"] = serde_json::json!("Retry with backoff");
+        crate::text_policy::stamp(&mut row);
+        let linked = Some(("claude".to_string(), "Retry with backoff".to_string()));
+        assert_eq!(ContinuousTracker::linked_intent(&row.to_string()), linked);
+    }
 
     /// The other half of the same leak: a watcher that was never started
     /// cannot outlive anything. `init` is run by test harnesses dozens of

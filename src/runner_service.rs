@@ -141,12 +141,25 @@ pub fn agent_env_beside(runner_env: &Path) -> PathBuf {
 /// produces the worst shape of failure — `claude` runs fine when the operator
 /// SSHes in to check, and the service that is supposed to run it says the
 /// command does not exist.
+///
+/// NixOS keeps nothing in the system directories but `sh` and `env`: `git`
+/// lives in `/run/current-system/sw/bin`, and a user's own tools in their Nix
+/// profile (`~/.nix-profile/bin`, or `/etc/profiles/per-user/<name>/bin` when
+/// the system config installs them). Those come last, and on any other Linux
+/// they don't exist and are skipped.
 pub fn service_path(home: &Path) -> String {
+    let user = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let home = home.display();
-    format!(
+    let mut path = format!(
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\
-         {home}/.local/bin:{home}/.cargo/bin"
-    )
+         {home}/.local/bin:{home}/.cargo/bin:\
+         {home}/.nix-profile/bin:{home}/.local/state/nix/profile/bin"
+    );
+    if !user.is_empty() {
+        path.push_str(&format!(":/etc/profiles/per-user/{user}/bin"));
+    }
+    path.push_str(":/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin");
+    path
 }
 
 /// Everything the unit template needs. Split out from [`InstallOpts`] so the
@@ -768,6 +781,24 @@ fn quote(v: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_service_finds_tools_where_nixos_keeps_them() {
+        let p = service_path(Path::new("/home/mo"));
+        let dirs: Vec<&str> = p.split(':').collect();
+        for want in [
+            "/home/mo/.nix-profile/bin",
+            "/etc/profiles/per-user/mo/bin",
+            "/run/current-system/sw/bin",
+        ] {
+            assert!(dirs.contains(&want), "{want} missing from {p}");
+        }
+        // The usual places still win over Nix's.
+        let at = |d: &str| dirs.iter().position(|x| *x == d).unwrap();
+        assert!(at("/usr/bin") < at("/run/current-system/sw/bin"));
+        assert!(at("/home/mo/.local/bin") < at("/home/mo/.nix-profile/bin"));
+        assert!(!p.contains(' '), "{p}");
+    }
 
     fn spec(scope: Scope) -> UnitSpec {
         UnitSpec {

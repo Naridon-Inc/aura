@@ -393,7 +393,14 @@ export function NativeTerminal({
       // backdrop at that point and there is nothing to read behind the sheet.
       // Anything else is a clip: the terminal keeps running at `hole`'s size
       // and the native view steps off the part the sheet needs.
-      const clipCss = isShown() ? clearRect(holeCss, openOverlayRects()) : null;
+      //
+      // A window closed to the menu bar or minimised parks what it opened: a
+      // placed surface keeps its render loop waking sixty times a second for
+      // a screen nobody can see, where a parked one waits. One not opened yet
+      // still opens, so its shell starts.
+      const windowHidden = opened && document.visibilityState === "hidden";
+      const clipCss =
+        !windowHidden && isShown() ? clearRect(holeCss, openOverlayRects()) : null;
       // `placementFor` is asked about the CLIP, because the clip is the box the
       // surface will occupy, and a clip too small to paint has to park for the
       // same reason a collapsed hole does. When there is no clip the rect it
@@ -463,7 +470,7 @@ export function NativeTerminal({
             termId,
             ...(attachSessionId
               ? { sessionId: attachSessionId }
-              : { cwd: cwd ?? repoRoot ?? null }),
+              : { cwd: cwd ?? repoRoot ?? null, repoRoot: repoRoot ?? null }),
             // The HOLE, never the clip. This call is what sizes the shell, and
             // a terminal must not be born with the columns a menu happened to
             // leave it — the menu closes a second later and the shell would
@@ -641,11 +648,30 @@ export function NativeTerminal({
     // changes and no observer fires. The browser hole reached the same
     // conclusion (`BrowserTab`, 400ms) after the same class of bug. A tick
     // costs one rect read, and `moveTo` drops it when nothing moved.
-    const sweep = window.setInterval(schedule, SWEEP_MS);
-    // A surface cannot paint while the window is hidden, so the sweep above
-    // achieves nothing until it is back — but the app may well have relaid out
-    // in the meantime. Re-measure on the way in rather than waiting a tick.
-    document.addEventListener("visibilitychange", schedule);
+    let sweep: number | null = null;
+    const startSweep = () => {
+      if (sweep === null) sweep = window.setInterval(schedule, SWEEP_MS);
+    };
+    const stopSweep = () => {
+      if (sweep !== null) window.clearInterval(sweep);
+      sweep = null;
+    };
+    if (document.visibilityState !== "hidden") startSweep();
+    // A surface cannot paint while the window is hidden, so the sweep stops
+    // until it is back and the surface is parked at once — directly, since a
+    // hidden page runs no animation frames. The app may well have relaid out
+    // in the meantime, so the way back in re-measures rather than waiting a
+    // tick.
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        stopSweep();
+        void reconcile();
+      } else {
+        startSweep();
+        schedule();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
 
     listen<{ termId: string }>("native-term:closed", (evt) => {
       if (evt.payload.termId === termId) {
@@ -665,7 +691,7 @@ export function NativeTerminal({
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
       attrs.disconnect();
-      window.clearInterval(sweep);
+      stopSweep();
       window.removeEventListener("resize", schedule, true);
       window.removeEventListener("scroll", schedule, true);
       window.removeEventListener("click", scheduleOverlayCheck, true);
@@ -674,7 +700,7 @@ export function NativeTerminal({
       window.removeEventListener(NATIVE_OVERLAYS_CHANGED, scheduleOverlayCheck);
       for (const t of overlayTimers) window.clearTimeout(t);
       overlayTimers.clear();
-      document.removeEventListener("visibilitychange", schedule);
+      document.removeEventListener("visibilitychange", onVisibility);
       unlistenClosed?.();
       // Persist across tab/group switches like xterm: keep the Rust PTY + GPU
       // surface alive and just park it far offscreen so it stops painting over

@@ -27,6 +27,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FileDiffStat, GitStatusEntry } from "./api";
+import { periodFor, windowActivity } from "./appActivity";
 import { usePanelActive } from "./panelActive";
 import {
   gitDiffStatsPerFile,
@@ -82,6 +83,8 @@ type Store = {
   snap: Snapshot;
   subs: Set<(s: Snapshot) => void>;
   timer: number | null;
+  /** The period `timer` runs at. */
+  every: number | null;
   inFlight: boolean;
   /** A read was asked for while one was already running — run it again once
    *  this one settles rather than dropping it. */
@@ -107,6 +110,7 @@ function storeFor(scope: string): Store {
       snap: { ...EMPTY, stats: new Map(), loading: true },
       subs: new Set(),
       timer: null,
+      every: null,
       inFlight: false,
       again: false,
     };
@@ -202,21 +206,17 @@ async function read(scope: string): Promise<void> {
   }
 }
 
-function documentVisible(): boolean {
-  return typeof document === "undefined" || document.visibilityState === "visible";
-}
-
+// Each read runs `git status` and a numstat, so the pace follows the window:
+// as set while it is in use, slower behind another app, stopped while hidden.
 function retime(scope: string): void {
   const s = stores.get(scope);
   if (!s) return;
-  const wanted = s.subs.size > 0 && documentVisible();
-  if (wanted && s.timer === null) {
-    const every = needsPolling(rootOfScope(scope)) ? REMOTE_POLL_MS : POLL_MS;
-    s.timer = window.setInterval(() => void read(scope), every);
-  } else if (!wanted && s.timer !== null) {
-    window.clearInterval(s.timer);
-    s.timer = null;
-  }
+  const base = needsPolling(rootOfScope(scope)) ? REMOTE_POLL_MS : POLL_MS;
+  const every = s.subs.size > 0 ? periodFor(windowActivity.now(), base) : null;
+  if (s.timer !== null && s.every === every) return;
+  if (s.timer !== null) window.clearInterval(s.timer);
+  s.timer = every === null ? null : window.setInterval(() => void read(scope), every);
+  s.every = every;
 }
 
 let wired = false;
@@ -224,10 +224,11 @@ let wired = false;
 function wireGlobals(): void {
   if (wired || typeof window === "undefined") return;
   wired = true;
-  document.addEventListener("visibilitychange", () => {
+  windowActivity.subscribe((activity) => {
     for (const [scope, s] of stores) {
       retime(scope);
-      if (documentVisible() && s.subs.size > 0) void read(scope);
+      // Back in use: catch up now rather than a slowed tick from now.
+      if (activity === "active" && s.subs.size > 0) void read(scope);
     }
   });
   // Commit / push / pull / checkout anywhere in the app broadcasts this —

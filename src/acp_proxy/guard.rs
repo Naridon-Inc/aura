@@ -252,12 +252,9 @@ impl<E: Effects> Guard<E> {
         if call.is_some() && snapshot {
             self.awaiting.insert(path.to_string());
         }
-        let turn = self.active.get(sid).and_then(|k| self.turns.get(k));
-        let prompt = turn.map(|t| t.prompt.clone()).unwrap_or_default();
         let cwd = self.cwd.get(sid).cloned().unwrap_or_default();
         if snapshot {
-            let why = why_for(&prompt);
-            self.effects.snapshot(&WriteAt { path, why: &why, session: sid, cwd: &cwd });
+            self.effects.snapshot(&WriteAt { path, session: sid, cwd: &cwd });
         }
         if let Some(turn) = self.active.get(sid).and_then(|k| self.turns.get_mut(k)) {
             if !turn.writes.iter().any(|w| w == path) {
@@ -319,15 +316,6 @@ fn refusal(params: &Value) -> Value {
         }
     }
     json!({ "outcome": "cancelled" })
-}
-
-fn why_for(prompt: &str) -> String {
-    let p = one_line(prompt, 160);
-    if p.is_empty() {
-        "edited by an ACP agent through aura acp-proxy".to_string()
-    } else {
-        format!("asked: {p}")
-    }
 }
 
 pub(crate) fn one_line(s: &str, max: usize) -> String {

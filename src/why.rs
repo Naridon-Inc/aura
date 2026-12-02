@@ -413,10 +413,17 @@ fn last_commit_via_libgit2(repo: &git2::Repository, rel: &Path) -> Option<git2::
     None
 }
 
-/// Read the Aura checkpoint note attached to a commit, if any.
+/// What the Aura checkpoint note attached to a commit says about itself, if
+/// one was written. Only its header: a note can hold a whole repo's graph.
 fn checkpoint_note(repo: &git2::Repository, oid: git2::Oid) -> Option<serde_json::Value> {
-    let note = repo.find_note(Some("refs/notes/aura"), oid).ok()?;
-    serde_json::from_str(note.message()?).ok()
+    let header = crate::checkpoint::CheckpointStore::header_on(repo, oid)?;
+    Some(serde_json::json!({
+        "id": header.id,
+        "agent_id": header.agent_id,
+        "intent": header.intent,
+        "timestamp": header.timestamp,
+        "node_count": header.node_count,
+    }))
 }
 
 /// Make a path repo-relative, whatever the caller typed.

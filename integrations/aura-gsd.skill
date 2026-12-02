@@ -18,7 +18,7 @@ aura snapshot "pre-edit safety snapshot"
 ### Before Committing
 1. Log your intent:
 ```bash
-echo "[Gemini CLI] Refactored auth middleware to support JWT" > .gemini.intent
+aura log-intent --type Refactor "Refactored auth middleware to support JWT"
 ```
 2. Check for violations:
 ```bash
@@ -116,7 +116,7 @@ aura restore <snapshot_id>                  # Restore from snapshot
 
 ## Rules
 - **Snapshot first** before large edits
-- **MANDATORY: Log intent** — after every set of code changes, you MUST write your reasoning to `.gemini.intent` or call `aura_log_intent` via MCP. Without this, the pre-commit hook detects "Intent Poisoning" and blocks the commit. This is not optional.
+- **MANDATORY: Log intent** — after every set of code changes, you MUST run `aura log-intent` or call `aura_log_intent` via MCP. Without this, the pre-commit hook detects "Intent Poisoning" and blocks the commit. This is not optional.
 - **Atomic waves** for complex tasks — use `aura plan` + `aura execute`
 - **Verify before commit** — run `aura pr-review`
 - **Never bypass** — do not use `--no-verify` on git commits

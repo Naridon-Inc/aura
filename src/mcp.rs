@@ -9,6 +9,8 @@ use std::sync::Mutex;
 
 /// Review comments an agent leaves on the diff (`aura_review_comment*`).
 mod review_comments;
+mod handover_read;
+use handover_read::{HandoverCheckpoint, HandoverNodes};
 
 /// The connecting client's canonical agent id, captured from the MCP
 /// `initialize` handshake's `clientInfo.name`. The server is always driven by
@@ -94,6 +96,9 @@ pub struct McpServer;
 impl McpServer {
     /// Starts the stdio-based MCP Server loop
     pub fn serve() {
+        // This process holds the zones its agent claims; it renews them while
+        // it runs, so they lapse soon after the agent goes away.
+        crate::team_zones::renew::keep_alive_in_background();
         let stdin = io::stdin();
         let mut stdout = io::stdout();
 
@@ -112,6 +117,7 @@ impl McpServer {
                 if req.id.is_none() {
                     continue;
                 }
+                let was_tool_call = req.method == "tools/call";
                 let response = Self::handle_request(req);
                 let res_json = match serde_json::to_string(&response) {
                     Ok(j) => j,
@@ -125,6 +131,15 @@ impl McpServer {
                     return;
                 }
                 let _ = stdout.flush();
+                // A tool call can briefly need a lot of memory and free it
+                // all; ask for it back now that the answer is out, or the
+                // server keeps its largest call's footprint for the rest of
+                // the session (see `memory_relief`).
+                if was_tool_call {
+                    drop(res_json);
+                    drop(response);
+                    crate::memory_relief::give_back();
+                }
             } else {
                 // Malformed / unparseable input — log and move on. We cannot
                 // reply with a parse error lacking an id because some clients
@@ -912,11 +927,12 @@ impl McpServer {
                             },
                             {
                                 "name": "aura_sentinel_release",
-                                "description": "Manually release function claims for this session. Optionally release only claims for a specific file.",
+                                "description": "Manually release function claims for this session. Optionally release only claims for a specific file, or release a zone by id (here and on the team board).",
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {
-                                        "file_path": { "type": "string", "description": "Optional: release claims only for this file. If omitted, releases all claims." }
+                                        "file_path": { "type": "string", "description": "Optional: release claims only for this file. If omitted, releases all claims." },
+                                        "zone_id": { "type": "string", "description": "Optional: release this zone (the id aura_zone_claim answered with) instead of function claims." }
                                     }
                                 },
                                 "annotations": {
@@ -924,7 +940,7 @@ impl McpServer {
                                     "readOnlyHint": false,
                                     "destructiveHint": false,
                                     "idempotentHint": true,
-                                    "openWorldHint": false,
+                                    "openWorldHint": true,
                                     "auraCapability": "auto"
                                 }
                             },
@@ -2283,6 +2299,7 @@ impl McpServer {
                 if let Some(tools) = listing["result"]["tools"].as_array_mut() {
                     tools.extend(crate::mcp_workspace::tool_definitions());
                     tools.extend(review_comments::tool_definitions());
+                    tools.extend(crate::meaning_edit::tool_definitions());
                 }
                 listing
                 // end AURA-1295
@@ -2448,6 +2465,7 @@ impl McpServer {
                     n if n.starts_with("aura_review_comment") => {
                         review_comments::call(n, args, &caller_agent_id())
                     }
+                    n if crate::meaning_edit::handles(n) => crate::meaning_edit::call(n, args, &caller_agent_id()),
                     _ => json!({ "isError": true, "content": [{ "type": "text", "text": "Unknown tool" }] })
                 };
 
@@ -2741,7 +2759,10 @@ impl McpServer {
             Err(_) => return json!({ "content": [{ "type": "text", "text": "Not a git repository." }] }),
         };
 
-        if let Ok(checkpoints) = CheckpointStore::latest_checkpoints(&repo, 10) {
+        // Headers only: a history row needs no node, and a node read here
+        // would be ten whole graphs.
+        {
+            let checkpoints = CheckpointStore::latest_headers(&repo, 10);
             if !checkpoints.is_empty() {
                 // Build structured data, encode as TOON for token efficiency
                 let entries: Vec<Value> = checkpoints
@@ -2761,7 +2782,7 @@ impl McpServer {
                             // ten of them untruncated defeats the point of
                             // a compact history digest.
                             "intent": crate::continuity::assemble::truncate(&c.intent, 240),
-                            "nodes": c.ast_nodes.len(),
+                            "nodes": c.node_count,
                             "ts": c.timestamp
                         })
                     })
@@ -3250,10 +3271,11 @@ impl McpServer {
                 log_entry["task_seq"] = json!(seq);
             }
         }
+        crate::text_policy::stamp(&mut log_entry);
         // CAP-01: stamp the canonical scope manifest, or quarantine the row
         // instead of attaching an unscoped event to this project's log.
         let active_session_id = SessionManager::get_active_session().map(|s| s.session_id);
-        match crate::scope::stamp_or_quarantine(
+        let scoped = match crate::scope::stamp_or_quarantine(
             std::path::Path::new("."),
             "intent",
             &agent,
@@ -3267,9 +3289,13 @@ impl McpServer {
                     use std::io::Write;
                     let _ = writeln!(file, "{}", log_entry.to_string());
                 }
+                true
             }
-            Err(reason) => eprintln!("aura mcp log_intent: {} — row quarantined", reason),
-        }
+            Err(reason) => {
+                eprintln!("aura mcp log_intent: {} — row quarantined", reason);
+                false
+            }
+        };
 
         // Mark that intent has been logged for this session
         let _ = std::fs::write(".aura/.intent_logged", "1");
@@ -3277,8 +3303,10 @@ impl McpServer {
         // Send the rationale to the team, the same way `aura log-intent` does.
         // Both writers append the same row shape to the same file, so both
         // have to push it or the cloud's copy depends on which surface the
-        // agent happened to use.
-        crate::intent_sync::push(&log_entry, std::path::Path::new("."));
+        // agent happened to use. A quarantined row is not this project's.
+        if scoped {
+            crate::intent_sync::push(&log_entry, std::path::Path::new("."));
+        }
 
         // Auto-push modified function bodies to mothership for real-time team sync
         let mut auto_push_msg = String::new();
@@ -3300,10 +3328,11 @@ impl McpServer {
                                 .extension().and_then(|e| e.to_str()).unwrap_or("");
                             if let Ok(mut parser) = crate::parser::SemanticParser::new() {
                                 if let Ok(nodes) = parser.parse_file(&source, ext) {
+                                    let bodies = crate::function_body::FunctionBodies::new(&source);
                                     let payloads: Vec<crate::live_sync::SyncFunctionPayload> = nodes.iter()
                                         .filter_map(|n| {
                                             let ident = n.identifier.as_ref()?;
-                                            let body = crate::live_sync::extract_function_body(&source, ident)?;
+                                            let body = bodies.body_of(ident)?;
                                             Some(crate::live_sync::SyncFunctionPayload {
                                                 file_path: file_path.clone(),
                                                 function_name: ident.clone(),
@@ -3424,7 +3453,7 @@ Re-log with one of: {}.",
         if let Some(q) = args.get("question").and_then(|v| v.as_str()).map(str::trim) {
             if !q.is_empty() {
                 let (_, checkpoints) = crate::ask_local::read_stores();
-                let a = crate::ask_local::answer(q, &rows, &checkpoints, limit);
+                let a = crate::ask_local::answer_from(q, &rows, &checkpoints, limit);
                 return json!({ "content": [{ "type": "text", "text": a.to_json().to_string() }] });
             }
         }
@@ -3505,11 +3534,11 @@ Re-log with one of: {}.",
         };
 
         let config = crate::config::ConfigManager::load();
-        let checkpoints = CheckpointStore::latest_checkpoints(&repo, 1).unwrap_or_default();
+        let checkpoints = CheckpointStore::latest_headers(&repo, 1);
 
         let mut tracked_count = 0;
         if let Some(latest) = checkpoints.first() {
-            tracked_count = latest.ast_nodes.len();
+            tracked_count = latest.node_count;
         }
 
         // Session & turn-level tracking
@@ -3933,10 +3962,28 @@ Re-log with one of: {}.",
             Err(_) => return json!({ "isError": true, "content": [{ "type": "text", "text": "Not a git repository." }] }),
         };
 
-        let results = match CheckpointStore::get_all_checkpoints(&repo) {
-            Ok(r) => r,
-            Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("Failed to load checkpoints: {}", e) }] }),
+        // The handover shows the newest three checkpoints, each diffed
+        // against the one before it, so it needs four — and only four. Read
+        // them newest first within a byte and time budget instead of parsing
+        // every checkpoint in the store, which on a large repo was gigabytes
+        // and a minute for an answer that uses four.
+        let budget = crate::checkpoint_walk::ReadBudget {
+            max_checkpoints: 4,
+            max_note_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+            max_total_bytes: 192 * 1024 * 1024,
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+            oversized: crate::checkpoint_walk::Oversized::Stop,
         };
+        let mut results: Vec<HandoverCheckpoint> = Vec::new();
+        let report = crate::checkpoint_walk::walk_recent(&repo, CheckpointStore::NOTES_REF, &budget, |note| {
+            match HandoverCheckpoint::read(note) {
+                Ok(cp) => {
+                    results.push(cp);
+                    crate::checkpoint_walk::Visit::Used
+                }
+                Err(_) => crate::checkpoint_walk::Visit::Unreadable,
+            }
+        });
 
         // A checkpoint's `ast_nodes` is the FULL AST snapshot (tens of thousands
         // of nodes on a large repo), not a diff. Emitting all of it produced a
@@ -3944,18 +3991,26 @@ Re-log with one of: {}.",
         // recover the *genuinely* modified nodes by diffing each checkpoint
         // against the next-older one (results is newest-first), and emit only
         // those — with a true `count` and a hard safety cap so a pathological
-        // diff can never re-introduce a giant dump.
+        // diff can never re-introduce a giant dump. A save point carries its
+        // own diff: the files it changed, old and new, and only those are read.
         const MAX_HANDOVER_NODES: usize = 60;
         let mut xml_payload = String::from("<aura_semantic_context>\n");
-        for (i, data) in results.iter().take(3).enumerate() {
-            xml_payload.push_str(&format!("  <checkpoint id=\"{}\" agent=\"{}\">\n", data.id, data.agent_id));
-            xml_payload.push_str(&format!("    <intent>{}</intent>\n", data.intent.replace('\n', " ")));
+        for (i, cp) in results.iter().take(3).enumerate() {
+            xml_payload.push_str(&format!("  <checkpoint id=\"{}\" agent=\"{}\">\n", cp.id, cp.agent_id));
+            xml_payload.push_str(&format!("    <intent>{}</intent>\n", cp.intent.replace('\n', " ")));
 
-            // Identifiers changed vs the next-older checkpoint. The oldest
-            // checkpoint in the window has no baseline → empty (we don't dump
-            // the whole graph as "modified").
-            let changed: std::collections::HashSet<String> = match results.get(i + 1) {
-                Some(prev) => crate::parser::SemanticParser::diff_nodes(&prev.ast_nodes, &data.ast_nodes)
+            // The oldest checkpoint in the window has no baseline → empty (we
+            // don't dump the whole graph as "modified").
+            let (old_nodes, new_nodes): (&[crate::models::AstNode], &[crate::models::AstNode]) = match &cp.nodes {
+                HandoverNodes::Changed { old, new } => (old.as_slice(), new.as_slice()),
+                HandoverNodes::Whole(nodes) => match results.get(i + 1).map(|prev| &prev.nodes) {
+                    Some(HandoverNodes::Whole(prev)) => (prev.as_slice(), nodes.as_slice()),
+                    _ => (&[], &[]),
+                },
+            };
+            // Identifiers changed vs the baseline.
+            let changed: std::collections::HashSet<String> =
+                crate::parser::SemanticParser::diff_nodes(old_nodes, new_nodes)
                     .into_iter()
                     // A rename arrives as "old -> new"; only the new name
                     // exists in this checkpoint's nodes, so match on it —
@@ -3965,11 +4020,8 @@ Re-log with one of: {}.",
                         Some((_, new_name)) => new_name.to_string(),
                         None => ident,
                     })
-                    .collect(),
-                None => std::collections::HashSet::new(),
-            };
-            let modified: Vec<_> = data
-                .ast_nodes
+                    .collect();
+            let modified: Vec<_> = new_nodes
                 .iter()
                 .filter(|n| {
                     n.identifier
@@ -4005,6 +4057,13 @@ Re-log with one of: {}.",
                 xml_payload.push_str("/>\n");
             }
             xml_payload.push_str("    </modified_nodes>\n  </checkpoint>\n");
+        }
+        // Fewer checkpoints than the window, because one was too large or a
+        // limit was reached: say so, so the next agent does not take a short
+        // handover for a quiet session.
+        if let Some(why) = report.shortfall(true) {
+            let why = why.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            xml_payload.push_str(&format!("  <partial>{}</partial>\n", why));
         }
         // Append signed-intent provenance so a downstream agent can verify
         // the chain of recent intents on its own (S1 sigstore-live).
@@ -4910,16 +4969,12 @@ Re-log with one of: {}.",
         let repo = Repository::open(".").ok();
         let mut ast_context = String::new();
         if let Some(ref repo) = repo {
-            if let Ok(Some(latest)) = CheckpointStore::latest_checkpoint(repo) {
-                // Filter nodes by identifier prefix matching the file
-                let relevant_nodes: Vec<&crate::models::AstNode> = latest.ast_nodes.iter()
-                    .take(50) // limit to avoid huge output
-                    .collect();
-                for node in &relevant_nodes {
-                    let ident = node.identifier.as_deref().unwrap_or("anon");
-                    let deps: Vec<String> = node.dependencies.iter().map(|d| d.name.clone()).collect();
-                    ast_context.push_str(&format!("  {} {} (calls: {})\n", node.kind, ident, deps.join(", ")));
-                }
+            // This file's own nodes, read from its piece alone; 50 keeps the
+            // prompt small.
+            for node in CheckpointStore::latest_file_nodes(repo, file_path, 50) {
+                let ident = node.identifier.as_deref().unwrap_or("anon");
+                let deps: Vec<String> = node.dependencies.iter().map(|d| d.name.clone()).collect();
+                ast_context.push_str(&format!("  {} {} (calls: {})\n", node.kind, ident, deps.join(", ")));
             }
         }
 
@@ -5286,7 +5341,7 @@ Re-log with one of: {}.",
         // when it is reachable — it used to be the only one, which is why this
         // tool returned an authentication error on a repo full of history.
         let (rows, checkpoints) = crate::ask_local::read_stores();
-        let local = crate::ask_local::answer(&question, &rows, &checkpoints, 5);
+        let local = crate::ask_local::answer_from(&question, &rows, &checkpoints, 5);
         let local_text = Self::render_local_answer(&local);
 
         let config = crate::config::ConfigManager::load();
@@ -5343,9 +5398,14 @@ Re-log with one of: {}.",
             return a.empty_line();
         }
         let mut out = format!(
-            "Searched {} intents and {} checkpoints in this repository.\n",
-            a.corpus.intents, a.corpus.checkpoints
+            "Searched {} intents and {} in this repository.\n",
+            a.corpus.intents,
+            a.corpus.checkpoints_phrase()
         );
+        if let Some(p) = &a.corpus.partial {
+            out.push_str(p);
+            out.push('\n');
+        }
         for (i, h) in a.hits.iter().enumerate() {
             out.push_str(&format!(
                 "\n{}. [{}] {}\n   {}\n   {} · {}\n",
@@ -5479,10 +5539,11 @@ Re-log with one of: {}.",
             Err(e) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!("Parse failed: {}", e) }] }),
         };
 
+        let bodies = crate::function_body::FunctionBodies::new(&source);
         let mut payloads = Vec::new();
         for node in &nodes {
             if let Some(ref ident) = node.identifier {
-                if let Some(body) = crate::live_sync::extract_function_body(&source, ident) {
+                if let Some(body) = bodies.body_of(ident) {
                     payloads.push(crate::live_sync::SyncFunctionPayload {
                         file_path: file_path.to_string(),
                         function_name: ident.clone(),
@@ -5612,30 +5673,35 @@ Re-log with one of: {}.",
         };
         let zone = crate::sentinel::SentinelManager::create_zone(&session_id, patterns.clone(), mode);
 
-        let mut cloud_note = String::new();
-        if crate::cloud_zones::cloud_routed_for_current_repo() {
-            let mut ok = 0usize;
-            let mut errs: Vec<String> = Vec::new();
-            for p in &patterns {
-                match crate::cloud_zones::claim_zone(p, claim_kind) {
-                    Ok(_) => ok += 1,
-                    Err(e) => errs.push(e),
-                }
-            }
-            cloud_note = if errs.is_empty() {
-                format!(" Cloud: {}/{} claimed.", ok, patterns.len())
-            } else {
-                format!(" Cloud: {}/{} claimed ({} error(s), first: {}).", ok, patterns.len(), errs.len(), errs[0])
-            };
-        }
+        // The same repo-scoped share the CLI makes, held by this server.
+        crate::team_zones::renew::keep_alive_in_background();
+        let me = std::process::id();
+        let holder = crate::team_zones::renew::renews(me).then_some(me);
+        let shared = crate::team_zones::share_claim(&patterns, claim_kind, None, &zone.zone_id, holder);
 
         json!({ "content": [{ "type": "text", "text": format!(
-            "Zone '{}' created for session {}. Patterns: {:?}, Mode: {:?}.{}",
-            zone.zone_id, zone.session_id, zone.patterns, zone.mode, cloud_note
+            "Zone '{}' created for session {}. Patterns: {:?}, Mode: {:?}. Team: {}. Release with aura_sentinel_release {{\"zone_id\": \"{}\"}}.",
+            zone.zone_id, zone.session_id, zone.patterns, zone.mode, shared.describe(), zone.zone_id
         ) }] })
     }
 
     fn tool_sentinel_release(args: Value) -> Value {
+        // A zone is released where it binds and on the team board, as
+        // `aura team zones release` does; the board only lets its owner (or an
+        // admin) release it.
+        if let Some(zone_id) = args["zone_id"].as_str().map(str::trim).filter(|z| !z.is_empty()) {
+            let local = crate::sentinel::SentinelManager::release_zone(zone_id);
+            let team = crate::live_sync::delete_remote_zone(zone_id);
+            let text = match (local, &team) {
+                (true, Ok(_)) => format!("Zone '{zone_id}' released here and on the team board."),
+                (true, Err(e)) => format!("Zone '{zone_id}' released here; team board: {e}."),
+                (false, Ok(_)) => format!("Zone '{zone_id}' released on the team board (nothing local by that id)."),
+                (false, Err(e)) => return json!({ "isError": true, "content": [{ "type": "text", "text": format!(
+                    "No zone '{zone_id}' here, and the team board said: {e}."
+                ) }] }),
+            };
+            return json!({ "content": [{ "type": "text", "text": text }] });
+        }
         let session_id = SessionManager::get_active_session()
             .map(|s| s.session_id)
             .unwrap_or_else(|| "unknown".to_string());
@@ -6005,16 +6071,39 @@ Re-log with one of: {}.",
     /// An identical answer already served this session comes back with the
     /// bodies elided (dedup) unless `refresh:true`.
     /// Shared loader for the graph-ops tools: repo → checkpoints →
-    /// coherent graph view. Errors come back as ready-to-return payloads.
-    fn graph_ops_view() -> Result<(Vec<crate::models::AstNode>, String), Value> {
+    /// coherent graph view, read within a byte and time budget. Errors come
+    /// back as ready-to-return payloads; a view read from only part of the
+    /// history comes back with the sentence saying so, for
+    /// [`Self::with_partial_note`].
+    fn graph_ops_view() -> Result<(Vec<crate::models::AstNode>, String, Option<String>), Value> {
         let repo = Repository::open(".").map_err(|_| {
             json!({ "isError": true, "content": [{ "type": "text", "text": "Not a git repository." }] })
         })?;
-        let checkpoints = CheckpointStore::get_all_checkpoints(&repo).unwrap_or_default();
-        if checkpoints.is_empty() {
+        let view = crate::context_slice::load_graph_view(&repo);
+        if view.checkpoints == 0 {
             return Err(json!({ "content": [{ "type": "text", "text": "No checkpoints yet — the semantic graph is empty. Run `aura init` (baseline) or commit through the Aura hooks, then retry." }] }));
         }
-        Ok(crate::context_slice::current_graph_view(&checkpoints, 30))
+        if view.nodes.is_empty() {
+            if let Some(why) = view.partial {
+                return Err(json!({ "isError": true, "content": [{ "type": "text", "text": format!(
+                    "The semantic graph could not be read. {why} Use aura_defs/aura_refs with explicit files instead."
+                ) }] }));
+            }
+        }
+        Ok((view.nodes, view.version, view.partial))
+    }
+
+    /// Add the partial-graph sentence to a tool response, so an answer
+    /// composed from part of the history never passes for a whole one.
+    fn with_partial_note(mut response: Value, partial: Option<&str>) -> Value {
+        if let Some(why) = partial {
+            if let Some(items) = response.get_mut("content").and_then(|c| c.as_array_mut()) {
+                items.push(json!({ "type": "text", "text": format!(
+                    "Partial graph: this answer comes from part of the checkpoint history. {why}"
+                ) }));
+            }
+        }
+        response
     }
 
     /// `aura_graph_query(term, limit?)` — confidence-ranked definition
@@ -6029,7 +6118,7 @@ Re-log with one of: {}.",
             .and_then(|v| v.as_u64())
             .map(|n| (n as usize).clamp(1, 50))
             .unwrap_or(10);
-        let (nodes, graph_version) = match Self::graph_ops_view() {
+        let (nodes, graph_version, partial) = match Self::graph_ops_view() {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -6040,7 +6129,10 @@ Re-log with one of: {}.",
             "graph_version": graph_version.chars().take(12).collect::<String>(),
             "hits": hits,
         });
-        json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }] })
+        Self::with_partial_note(
+            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }] }),
+            partial.as_deref(),
+        )
     }
 
     /// `aura_graph_path(from, to, max_hops?)` — shortest call chain with
@@ -6060,16 +6152,17 @@ Re-log with one of: {}.",
             .and_then(|v| v.as_u64())
             .map(|n| n as usize)
             .unwrap_or(8);
-        let (nodes, graph_version) = match Self::graph_ops_view() {
+        let (nodes, graph_version, partial) = match Self::graph_ops_view() {
             Ok(v) => v,
             Err(e) => return e,
         };
         let rev = crate::callgraph::ReverseGraph::build(&nodes);
-        match crate::graph_ops::dependency_path(&nodes, &rev, &graph_version, &from, &to, max_hops)
+        let response = match crate::graph_ops::dependency_path(&nodes, &rev, &graph_version, &from, &to, max_hops)
         {
             Ok(path) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&path).unwrap_or_default() }] }),
             Err(msg) => json!({ "content": [{ "type": "text", "text": msg }] }),
-        }
+        };
+        Self::with_partial_note(response, partial.as_deref())
     }
 
     /// `aura_graph_explain(symbol, file?)` — callers, callees, freshness
@@ -6083,12 +6176,12 @@ Re-log with one of: {}.",
             .get("file")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let (nodes, graph_version) = match Self::graph_ops_view() {
+        let (nodes, graph_version, partial) = match Self::graph_ops_view() {
             Ok(v) => v,
             Err(e) => return e,
         };
         let rev = crate::callgraph::ReverseGraph::build(&nodes);
-        match crate::graph_ops::explain_symbol(
+        let response = match crate::graph_ops::explain_symbol(
             std::path::Path::new("."),
             &nodes,
             &rev,
@@ -6098,12 +6191,14 @@ Re-log with one of: {}.",
         ) {
             Ok(report) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&report).unwrap_or_default() }] }),
             Err(msg) => json!({ "content": [{ "type": "text", "text": msg }] }),
-        }
+        };
+        Self::with_partial_note(response, partial.as_deref())
     }
 
     fn tool_context_slice(args: Value) -> Value {
         use std::sync::{Mutex, OnceLock};
         static SERVED: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+        const SERVED_LIMIT: usize = 4096;
 
         let symbol = match args.get("symbol").and_then(|v| v.as_str()) {
             Some(s) if !s.trim().is_empty() => s.trim().to_string(),
@@ -6117,11 +6212,19 @@ Re-log with one of: {}.",
             Some(w) => w.to_path_buf(),
             None => return json!({ "isError": true, "content": [{ "type": "text", "text": "bare repo — no workdir" }] }),
         };
-        let checkpoints = CheckpointStore::get_all_checkpoints(&repo).unwrap_or_default();
-        if checkpoints.is_empty() {
+        let view = crate::context_slice::load_graph_view(&repo);
+        if view.checkpoints == 0 {
             return json!({ "content": [{ "type": "text", "text": "No checkpoints yet — the semantic graph is empty. Run `aura init` (baseline) or commit through the Aura hooks, then retry. Until then, aura_defs/aura_refs with explicit files is the fallback." }] });
         }
-        let (nodes, graph_version) = crate::context_slice::current_graph_view(&checkpoints, 30);
+        let partial = view.partial;
+        if view.nodes.is_empty() {
+            if let Some(why) = &partial {
+                return json!({ "isError": true, "content": [{ "type": "text", "text": format!(
+                    "The semantic graph could not be read. {why} Until it can, aura_defs/aura_refs with explicit files is the fallback."
+                ) }] });
+            }
+        }
+        let (nodes, graph_version) = (view.nodes, view.version);
 
         let mut q = crate::context_slice::SliceQuery::new(&symbol);
         q.file_hint = args.get("file").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -6154,6 +6257,13 @@ Re-log with one of: {}.",
             match map.get(&key) {
                 Some(prev) if *prev == body_hash && !refresh => deduped = true,
                 _ => {
+                    // A server lives for a whole agent session. Forgetting
+                    // what was served only means a repeat is sent in full
+                    // again, so past a few thousand slices start over rather
+                    // than grow for as long as the session lasts.
+                    if map.len() >= SERVED_LIMIT {
+                        map.clear();
+                    }
                     map.insert(key.clone(), body_hash.clone());
                 }
             }
@@ -6178,7 +6288,9 @@ Re-log with one of: {}.",
             })
             .collect();
 
-        let note = if result.defs.is_empty() {
+        let note = if result.defs.is_empty() && partial.is_some() {
+            "No definition of this symbol was found in the part of the graph that could be read — see `partial`. It may still exist; fall back to aura_defs with explicit files."
+        } else if result.defs.is_empty() {
             "No definition of this symbol exists at the current graph view (or it was deleted/renamed in the worktree). Check the spelling, or fall back to aura_defs with explicit files."
         } else if deduped {
             "Unchanged since earlier this session — bodies elided (dedup). Pass refresh:true to re-emit."
@@ -6201,6 +6313,7 @@ Re-log with one of: {}.",
                 "reduction_pct_est": reduction_pct,
             },
             "note": note,
+            "partial": partial,
         });
         json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }] })
     }

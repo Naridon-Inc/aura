@@ -52,6 +52,7 @@ export function AddComputer({
   onConnected,
   onSsh,
   initial = null,
+  here = true,
 }: {
   onClose: () => void;
   /** "Get one from Aura": hand over to the get-a-computer flow. */
@@ -62,6 +63,10 @@ export function AddComputer({
   /** The older way for a computer you have: its address and key, over SSH.
    *  Offered under the pasted line for whoever needs it. */
   onSsh?: () => void;
+  /** Whether the screen runs where Aura itself can run — the app. A browser
+   *  tab is not a computer that can join, so it doesn't offer "Use this
+   *  computer". */
+  here?: boolean;
 }) {
   const [way, setWay] = useState<Exclude<AddComputerWay, "aura"> | null>(initial);
   const pick = (next: AddComputerWay) => (next === "aura" ? onGetOne() : setWay(next));
@@ -69,7 +74,7 @@ export function AddComputer({
     <FullscreenOverlay onClose={onClose}>
       <div className="ui-make-place">
         <div className="ui-cloud-setup-page ui-add-computer">
-          <Ways way={way} onPick={pick} />
+          <Ways way={way} onPick={pick} here={here} />
           {way === "own" && <OwnComputer onConnected={onConnected} />}
           {way === "own" && onSsh && (
             <Button variant="link" size="sm" onClick={onSsh}>
@@ -100,10 +105,18 @@ const WAYS: { id: AddComputerWay; icon: typeof Cloud; label: string; hint: strin
 ];
 
 /** The three ways, as one list of rows. */
-export function Ways({ way, onPick }: { way: AddComputerWay | null; onPick: (way: AddComputerWay) => void }) {
+export function Ways({
+  way,
+  onPick,
+  here = true,
+}: {
+  way: AddComputerWay | null;
+  onPick: (way: AddComputerWay) => void;
+  here?: boolean;
+}) {
   return (
     <div className="ui-make-place-sizes" role="radiogroup" aria-label="How to add a computer">
-      {WAYS.map(({ id, icon: Icon, label, hint }) => (
+      {WAYS.filter(({ id }) => here || id !== "this").map(({ id, icon: Icon, label, hint }) => (
         <button
           key={id}
           type="button"

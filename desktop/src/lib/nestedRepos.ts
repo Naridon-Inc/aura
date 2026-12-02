@@ -7,8 +7,9 @@
 // Detection is a bounded walk on this machine's disk (`nested_repos_list`).
 // A project open on another machine is not walked from here.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type NestedDirty, type NestedRepo, type NestedWorktreeOutcome } from "./api";
+import { periodFor, useAppActivity } from "./appActivity";
 import type { ChangedFile } from "./useGitChanges";
 import { usePanelActive } from "./panelActive";
 import { needsPolling } from "./place/workApi";
@@ -119,16 +120,27 @@ const cache = new Map<string, NestedRepo[]>();
  *  project open on another machine, and until the first walk answers. */
 export function useNestedRepos(root: string | null | undefined): NestedRepo[] {
   const panelActive = usePanelActive();
+  // Each walk reads the disk and starts git, so it slows behind another app
+  // and stops while the window is hidden; focus re-walks at once (below).
+  const every = periodFor(useAppActivity(), REWALK_MS);
   const local = !!root && !needsPolling(root);
   const [repos, setRepos] = useState<NestedRepo[]>(() => (root && local ? cache.get(root) ?? NONE : NONE));
+  // What was last walked on showing, so a change of pace alone (the window
+  // going behind another app) does not walk again.
+  const walked = useRef<string | null>(null);
 
   useEffect(() => {
     if (!root || !local) {
+      walked.current = null;
       setRepos(NONE);
       return;
     }
     setRepos(cache.get(root) ?? NONE);
-    if (!panelActive) return;
+    if (!panelActive) {
+      walked.current = null;
+      return;
+    }
+    if (every === null) return;
     let alive = true;
     const load = () => {
       api
@@ -144,8 +156,11 @@ export function useNestedRepos(root: string | null | undefined): NestedRepo[] {
           // A failed walk keeps whatever was found last.
         });
     };
-    load();
-    const timer = window.setInterval(load, REWALK_MS);
+    if (walked.current !== root) {
+      walked.current = root;
+      load();
+    }
+    const timer = window.setInterval(load, every);
     window.addEventListener("aura:git-changed", load);
     window.addEventListener("focus", load);
     return () => {
@@ -154,7 +169,7 @@ export function useNestedRepos(root: string | null | undefined): NestedRepo[] {
       window.removeEventListener("aura:git-changed", load);
       window.removeEventListener("focus", load);
     };
-  }, [root, local, panelActive]);
+  }, [root, local, panelActive, every]);
 
   return repos;
 }

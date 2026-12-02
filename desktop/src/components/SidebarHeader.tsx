@@ -116,7 +116,7 @@ export function SidebarHeader({
       </div>
       {/* Middle: intentionally empty window-drag region. A running agent shows
           its "Thinking…" state inline in the chat where the user is looking,
-          and the menu-bar HUD / desk-pet carry the global fleet signal — a
+          and the menu-bar HUD carries the global fleet signal — a
           persistent animated label in the window chrome was redundant noise. */}
       {/* Right end (against the sidebar/work divider): workspace back/forward
           (the top-level project visit history) grouped beside settings +

@@ -868,6 +868,7 @@ mod tests {
 
     fn runner(name: &str, online: bool, kinds: &[&str]) -> CloudRunner {
         CloudRunner {
+            repo_id: None,
             id: name.to_string(),
             org_id: None,
             name: name.to_string(),

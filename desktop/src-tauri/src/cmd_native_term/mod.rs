@@ -51,13 +51,10 @@ use sink::TerminalSink;
 use surface::RectPx;
 
 const MAIN_WINDOW: &str = "main";
-/// Frame budget — the render thread wakes at least this often to service input
-/// and repaints only when the grid is dirty.
+/// How soon a frame the surface turned away (timed out, or lost and just
+/// reconfigured) is tried again. Only a terminal with an undrawn frame waits on
+/// this; an idle one sleeps until output or a control message arrives.
 const FRAME_MS: u64 = 16;
-/// How often a parked terminal folds pending output into its grid. Nothing is
-/// on screen, so this only bounds how much output queues; an unpark is not
-/// held behind it, because a parked loop waits on the control channel.
-const PARKED_TICK_MS: u64 = 100;
 
 /// Control messages sent from Tauri commands to a terminal's render thread.
 enum Ctrl {
@@ -149,9 +146,36 @@ enum Ctrl {
     Close,
 }
 
+/// Everything a render thread waits on, in one queue: the shell's output and
+/// the control messages. One queue is what lets an idle terminal sleep — a
+/// thread can only block on one channel, and with output and control apart it
+/// had to wake every frame to look at the other one.
+enum Inbox {
+    Pty(PtyEvent),
+    Ctrl(Ctrl),
+}
+
+/// The sending side of a terminal's control messages. It posts into the same
+/// [`Inbox`] its output arrives on, so a keystroke wakes a sleeping thread.
+#[derive(Clone)]
+struct CtrlTx(Sender<Inbox>);
+
+impl CtrlTx {
+    fn new(inbox: Sender<Inbox>) -> Self {
+        Self(inbox)
+    }
+
+    /// Fails only once the render thread has gone.
+    fn send(&self, msg: Ctrl) -> Result<(), std::sync::mpsc::SendError<()>> {
+        self.0
+            .send(Inbox::Ctrl(msg))
+            .map_err(|_| std::sync::mpsc::SendError(()))
+    }
+}
+
 /// Per-terminal handle held by the manager.
 struct TermControl {
-    ctrl: Sender<Ctrl>,
+    ctrl: CtrlTx,
     /// Opaque native view pointer (UI-thread only).
     view: usize,
     /// Set only for a pane attached to a PTY it does not own. That pane reads
@@ -160,6 +184,17 @@ struct TermControl {
     /// channel, so the thread would park on `recv` for the life of the app.
     /// Closing raises this and the bridge stops at its next poll.
     tap_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The shell this pane spawned and where it belongs, for the Mac
+    /// governor. `None` for a pane attached to a PTY it does not own — that
+    /// PTY's own registry reports it.
+    shell: Option<ShellRoot>,
+}
+
+/// A native terminal's own shell, as the Mac governor sees it.
+struct ShellRoot {
+    pid: u32,
+    place: String,
+    place_is_cwd: bool,
 }
 
 /// Shared GPU context — one adapter/device/queue for every terminal.
@@ -188,6 +223,31 @@ impl NativeTermManager {
             terms: Mutex::new(HashMap::new()),
             appearance: appearance::AppearanceStore::new(),
         }
+    }
+}
+
+impl NativeTermManager {
+    /// Every terminal whose shell this manager spawned, for the Mac
+    /// governor: only agents started at its prompt are governed.
+    pub(crate) fn governor_roots(&self) -> Vec<crate::mac_governor::SessionRoot> {
+        use crate::mac_governor::{Scope, SessionRoot};
+        self.terms
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, t)| {
+                let shell = t.shell.as_ref()?;
+                Some(SessionRoot {
+                    id: id.clone(),
+                    agent: None,
+                    place: shell.place.clone(),
+                    place_is_cwd: shell.place_is_cwd,
+                    pid: Some(shell.pid),
+                    in_daemon: false,
+                    scope: Scope::AgentsInside,
+                })
+            })
+            .collect()
     }
 }
 
@@ -394,6 +454,9 @@ pub async fn native_term_open(
     manager: State<'_, NativeTermManager>,
     term_id: String,
     cwd: Option<String>,
+    // The workspace the pane belongs to, when the caller knows it; the
+    // governor places the terminal there rather than by its folder.
+    repo_root: Option<String>,
     x: f64,
     y: f64,
     width: f64,
@@ -445,6 +508,17 @@ pub async fn native_term_open(
         extra_env: Vec::new(),
     })
     .map_err(|e| format!("spawn shell: {e}"))?;
+    let shell_root = {
+        let (place, place_is_cwd) = match repo_root.filter(|r| !r.is_empty()) {
+            Some(root) => (root, false),
+            None => (cwd_path.to_string_lossy().into_owned(), true),
+        };
+        ShellRoot {
+            pid: pty.pid(),
+            place,
+            place_is_cwd,
+        }
+    };
 
     // The core delivers PTY output on a tokio channel; bridge it to a std
     // channel the (sync) render thread can `recv_timeout` on. The forwarder
@@ -452,19 +526,23 @@ pub async fn native_term_open(
     let mut tok_events = pty
         .take_events()
         .ok_or_else(|| "pty events already taken".to_string())?;
-    let (evt_tx, events) = std::sync::mpsc::channel::<PtyEvent>();
+    let (inbox_tx, inbox) = std::sync::mpsc::channel::<Inbox>();
+    let evt_tx = inbox_tx.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = tok_events.recv().await {
-            if evt_tx.send(ev).is_err() {
-                break;
+            if evt_tx.send(Inbox::Pty(ev)).is_err() {
+                return;
             }
         }
+        // The control side keeps the inbox open, so the end of output has to
+        // be said rather than inferred from a disconnect.
+        let _ = evt_tx.send(Inbox::Pty(PtyEvent::Closed));
     });
 
     let mut grid = GridTerminal::with_palette(cols, rows, manager.appearance.get().palette);
     grid.set_focused(true);
 
-    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<Ctrl>();
+    let ctrl_tx = CtrlTx::new(inbox_tx);
 
     let thread_app = app.clone();
     let thread_id = term_id.clone();
@@ -481,8 +559,7 @@ pub async fn native_term_open(
                 font_px,
                 grid,
                 Box::new(pty),
-                events,
-                ctrl_rx,
+                inbox,
                 config,
             );
         })
@@ -499,6 +576,7 @@ pub async fn native_term_open(
             ctrl: ctrl_tx,
             view,
             tap_stop: None,
+            shell: Some(shell_root),
         },
     );
     // A concurrent open for the same id got here first; its surface is still
@@ -567,8 +645,7 @@ fn render_loop(
     mut renderer_font_px: f32,
     mut grid: GridTerminal,
     mut pty: Box<dyn TerminalSink>,
-    events: Receiver<PtyEvent>,
-    ctrl: Receiver<Ctrl>,
+    inbox: Receiver<Inbox>,
     mut config: wgpu::SurfaceConfiguration,
 ) {
     // How much of the hole is currently paintable. A terminal is born with all
@@ -603,47 +680,45 @@ fn render_loop(
         };
 
     loop {
-        // A control message taken while parked, serviced below with the rest.
-        let mut woke: Option<Ctrl> = None;
-        if hole.is_parked() {
-            // Offscreen: nothing to present, so wait on the control channel —
-            // the unpark that shows this pane again is serviced the moment it
-            // lands — and fold queued output in at a relaxed pace below.
-            match ctrl.recv_timeout(Duration::from_millis(PARKED_TICK_MS)) {
-                Ok(msg) => woke = Some(msg),
-                Err(RecvTimeoutError::Timeout) => {}
+        // Sleep until there is something to do. An idle terminal — visible,
+        // hidden behind another app, or parked offscreen — costs no wakeups at
+        // all; output and control messages share the inbox, so either one
+        // wakes it at once. The one exception is a frame the surface turned
+        // away: that is tried again a frame later rather than left undrawn.
+        let retry_frame = dirty && !hole.is_parked();
+        let first = if retry_frame {
+            match inbox.recv_timeout(Duration::from_millis(FRAME_MS)) {
+                Ok(msg) => Some(msg),
+                Err(RecvTimeoutError::Timeout) => None,
                 // Nobody can show or close this terminal any more.
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         } else {
-            // Block briefly on PTY output so idle terminals cost ~nothing.
-            match events.recv_timeout(Duration::from_millis(FRAME_MS)) {
-                Ok(PtyEvent::Output(bytes)) => {
-                    grid.apply_output(&bytes);
-                    dirty = true;
-                }
-                Ok(PtyEvent::Marker(_)) => {}
-                Ok(PtyEvent::Closed) => closed = true,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => closed = true,
+            match inbox.recv() {
+                Ok(msg) => Some(msg),
+                Err(_) => return,
             }
-        }
-        // Drain any backlog without blocking.
-        while let Ok(ev) = events.try_recv() {
-            match ev {
-                PtyEvent::Output(bytes) => {
-                    grid.apply_output(&bytes);
-                    dirty = true;
-                }
-                PtyEvent::Closed => closed = true,
-                PtyEvent::Marker(_) => {}
-            }
-        }
+        };
 
-        // Service control messages.
-        let mut next = woke.take().or_else(|| ctrl.try_recv().ok());
-        while let Some(msg) = next.take() {
-            next = ctrl.try_recv().ok();
+        // Service what arrived, then anything else already queued, in order.
+        // Output still lands in the grid while parked; the frame it dirtied is
+        // drawn once, when the pane is shown again.
+        let mut next = first.or_else(|| inbox.try_recv().ok());
+        while let Some(item) = next.take() {
+            next = inbox.try_recv().ok();
+            let msg = match item {
+                Inbox::Pty(PtyEvent::Output(bytes)) => {
+                    grid.apply_output(&bytes);
+                    dirty = true;
+                    continue;
+                }
+                Inbox::Pty(PtyEvent::Closed) => {
+                    closed = true;
+                    continue;
+                }
+                Inbox::Pty(PtyEvent::Marker(_)) => continue,
+                Inbox::Ctrl(msg) => msg,
+            };
             match msg {
                 Ctrl::Write(b) => {
                     // A fresh keystroke dismisses any selection, matching how
@@ -814,7 +889,7 @@ fn render_loop(
         // A live find's count moves without anyone touching the widget: new
         // output matches the query, or matched lines scroll out of the
         // scrollback. Cheap when no find is open — the engine returns early
-        // without a scan — so this can sit on the frame tick.
+        // without a scan — so it is checked after every wake.
         let find_now = FindReport::from(grid.find_status());
         if find_now != last_find {
             last_find = find_now;
@@ -832,8 +907,6 @@ fn render_loop(
         if closed {
             break;
         }
-        // Output still lands in the grid while parked; the frame it dirtied is
-        // drawn once, when the pane is shown again.
         if !dirty || hole.is_parked() {
             continue;
         }
@@ -1096,7 +1169,7 @@ pub fn native_term_copy(
     };
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     ctrl.send(Ctrl::Copy(tx)).map_err(|e| e.to_string())?;
-    // The render thread services ctrl every ≤16ms; a short timeout is ample and
+    // The render thread wakes for ctrl at once; a short timeout is ample and
     // keeps a dead thread from hanging the command.
     rx.recv_timeout(Duration::from_millis(500))
         .map_err(|_| "copy timed out".to_string())

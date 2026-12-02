@@ -247,10 +247,10 @@ mod tests {
     fn first_intent_call(body: &str) -> Option<usize> {
         let helper = body.find("\n            log_intent \"").or(body.find("\n        log_intent \""));
         let inline = body.find("aura log-intent \"");
-        match (helper, inline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        // Gemini's calls name the agent. Claude's `set -- log-intent "$text"`
+        // is the definition of `log_intent`, not a call.
+        let built = body.find("set -- log-intent \"Gemini ");
+        [helper, inline, built].into_iter().flatten().min()
     }
 
     #[test]

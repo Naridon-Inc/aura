@@ -25,23 +25,21 @@ use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 #[cfg(target_os = "macos")]
-use std::sync::mpsc::Sender;
-#[cfg(target_os = "macos")]
 use std::sync::Mutex;
 
 #[cfg(target_os = "macos")]
-use super::Ctrl;
+use super::{Ctrl, CtrlTx};
 
 /// Map of native view pointer -> that terminal's control channel.
 #[cfg(target_os = "macos")]
-fn targets() -> &'static Mutex<HashMap<usize, Sender<Ctrl>>> {
-    static TARGETS: OnceLock<Mutex<HashMap<usize, Sender<Ctrl>>>> = OnceLock::new();
+fn targets() -> &'static Mutex<HashMap<usize, CtrlTx>> {
+    static TARGETS: OnceLock<Mutex<HashMap<usize, CtrlTx>>> = OnceLock::new();
     TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Start routing wheel events on `view` to `ctrl`.
 #[cfg(target_os = "macos")]
-pub(crate) fn register(view: usize, ctrl: Sender<Ctrl>) {
+pub(crate) fn register(view: usize, ctrl: CtrlTx) {
     if let Ok(mut map) = targets().lock() {
         map.insert(view, ctrl);
     }

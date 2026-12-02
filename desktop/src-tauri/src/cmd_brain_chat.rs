@@ -82,6 +82,16 @@ impl BrainStreamRegistry {
         }
     }
 
+    /// Abort the handle for `session_id` and wait until it has unwound, so
+    /// what it had shown is saved before the caller writes the session.
+    pub(crate) async fn cancel_and_wait(&self, session_id: &str) {
+        let handle = self.inner.lock().unwrap().remove(session_id);
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
     /// Clear an entry once the stream has run to completion. We don't
     /// abort here — the task has already finished. This just frees the
     /// `JoinHandle` slot so the map doesn't grow without bound.
@@ -216,6 +226,7 @@ pub async fn brain_chat_turn(
     // is moved into nothing below, but we clone so the value stays available
     // both for persistence and for the (no-prior-session) fallback message.
     let user_text = user_message.clone();
+    let starting = brain::turn_stop::starting(&session_id).await;
 
     // Perceived-latency fix — persist + emit the user turn FIRST, before we
     // touch the Keychain to resolve the brain below. `persist_turn` writes the
@@ -425,6 +436,7 @@ pub async fn brain_chat_turn(
         // through `Place::resolve`. AURA-1308.
         machine_id: session.as_ref().and_then(|s| s.machine_id.clone()),
         linked_dirs: ctx.linked_dirs,
+        permission_session: Some(session_id.clone()),
     };
 
     let channel = format!("manager-chat-chunk:{session_id}");
@@ -437,6 +449,11 @@ pub async fn brain_chat_turn(
     let app_for_forget = app.clone();
     let sid_for_forget = session_id.clone();
 
+    // Stopped while it was being prepared. Filing it would also end whichever
+    // turn was sent since.
+    if starting.stopped() {
+        return Ok(());
+    }
     let handle = tokio::spawn(async move {
         let emit_chunk = |chunk: ChatChunk| {
             let _ = app_for_task.emit(&channel, &chunk);
@@ -561,6 +578,11 @@ pub async fn brain_chat_turn(
     });
 
     registry_handle.replace(&session_id, handle);
+    // A Stop while this turn was being prepared found nothing to abort. Asked
+    // after the handle is filed, so a Stop from here on finds it.
+    if starting.stopped() {
+        registry_handle.cancel(&session_id);
+    }
     Ok(())
 }
 
@@ -1665,6 +1687,7 @@ pub async fn brain_chat_cancel(
     registry: State<'_, BrainStreamRegistry>,
     session_id: String,
 ) -> Result<(), String> {
+    brain::turn_stop::mark_stopped(&session_id);
     registry.cancel(&session_id);
     Ok(())
 }

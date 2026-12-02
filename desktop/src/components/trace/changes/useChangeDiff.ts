@@ -63,7 +63,8 @@ export function useChangeDiff(
     setAuthor(null);
     if (!repoRoot || !file.commit) return;
     let alive = true;
-    fetchChangeNoteReport(repoRoot, file.commit)
+    const leave = new AbortController();
+    fetchChangeNoteReport(repoRoot, file.commit, leave.signal)
       .then((report) => {
         if (!alive) return;
         setNote(report.files.find((f) => f.file === file.path) ?? null);
@@ -75,6 +76,7 @@ export function useChangeDiff(
       });
     return () => {
       alive = false;
+      leave.abort();
     };
   }, [repoRoot, file.commit, file.path]);
 

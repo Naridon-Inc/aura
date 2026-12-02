@@ -267,6 +267,12 @@ pub fn run_amend(approve_removal: &[String], json: bool) -> i32 {
 // verify
 // ---------------------------------------------------------------------------
 
+/// Whether the gate has anything to enforce for the repository around `dir`.
+/// Cheap (no index, no scan): asked when the gate is stopped at its limit.
+pub(crate) fn approval_on_record(dir: &std::path::Path) -> bool {
+    Repository::discover(dir).is_ok_and(|repo| contract::load(&root_of(&repo)).is_some())
+}
+
 /// The gate. Returns the process exit code — non-zero blocks the commit.
 pub fn run_verify(json: bool) -> i32 {
     // The gate runs as a pre-commit hook, where the content being committed is

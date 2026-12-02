@@ -1,8 +1,8 @@
 //! What an empty conversation shows before its first message.
 //!
 //! The first chat in a project says where you are: the copy of the repository
-//! this chat works in, the branch it was made from, and how its setup script
-//! is doing. Once the project has
+//! this chat works in, the branch it was made from, whether the project's
+//! build came with it, and how its setup script is doing. Once the project has
 //! history, a new chat says which folder it is in and offers the earlier
 //! conversations and saved plans as attachments for the first message. The
 //! starters for a first chat sit above the composer (ChatStarters).
@@ -18,6 +18,7 @@ import { getActiveWorkspaceRoot } from "../../../lib/editorStore";
 import { usePlanPages, usePriorChats } from "./chatStartSources";
 import { PlanChips, TranscriptChips } from "./ChatStartAttachments";
 import { useSetupEntry } from "./ChatSetupEntry";
+import { useWarmEntry } from "./ChatWarmEntry";
 import "../../ui/chat-start.css";
 
 /** A branch name is "default" — the shared trunk, not a personal copy. We never
@@ -125,6 +126,7 @@ function NewCopyCard({
 }) {
   const repo = worktreeParentName(repoRoot) ?? projectLabel ?? folderName(repoRoot);
   const setup = useSetupEntry(repoRoot, sessionId);
+  const warm = useWarmEntry(repoRoot);
   const entries = [
     ...(ctx.base
       ? [
@@ -141,6 +143,7 @@ function NewCopyCard({
           },
         ]
       : []),
+    ...(warm ? [warm] : []),
     ...(setup ? [setup] : []),
   ];
   return (

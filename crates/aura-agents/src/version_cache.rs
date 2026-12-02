@@ -19,12 +19,16 @@
 //!  - An answer older than [`STALE_AFTER`] is still served at once, and a
 //!    refresh runs in the background. No caller waits on a probe when it
 //!    already holds an answer.
-//!  - A probe that hangs past [`PROBE_DEADLINE`] reads as "unknown" for this
-//!    call and is not cached; it may still land later.
+//!  - One probe per binary at a time. The default probe ends a CLI that hangs
+//!    (see [`crate::version_probe`]) and "unknown" is then kept like any other
+//!    answer, so the next list doesn't start it again. A provider's own probe
+//!    that runs past [`PROBE_DEADLINE`] reads as "unknown" for this call, and
+//!    no other starts beside it.
+//!  - A re-check that gets no answer keeps the version it already had.
 //!  - [`forget`] drops everything. `reload()` ("Look again") calls it,
 //!    because that is the user saying they just installed or upgraded a CLI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -51,6 +55,9 @@ struct Store {
     generation: u64,
     /// One background refresh at a time.
     refreshing: bool,
+    /// Probes that haven't returned, by generation and key. A [`forget`]
+    /// starts a new generation, so "Look again" doesn't wait on an old one.
+    in_flight: HashSet<(u64, String)>,
 }
 
 fn store() -> &'static Mutex<Store> {
@@ -100,19 +107,47 @@ fn lookup(providers: &[Arc<dyn AgentProvider>]) -> Lookup {
     out
 }
 
-/// Probe every provider at once and wait up to [`PROBE_DEADLINE`]. Answers
-/// that arrive are written back unless a [`forget`] happened since `generation`.
-/// Those that do not arrive in time are left out of the result, and their
-/// threads write back if they finish later.
+/// A probe in flight. Dropping it, also on a panic, lets the next one start.
+struct InFlight(u64, String);
+
+impl InFlight {
+    /// `None` when this binary is already being asked.
+    fn claim(generation: u64, key: &str) -> Option<Self> {
+        let mut store = store().lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .in_flight
+            .insert((generation, key.to_string()))
+            .then(|| Self(generation, key.to_string()))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut store = store().lock().unwrap_or_else(|e| e.into_inner());
+        store.in_flight.remove(&(self.0, self.1.clone()));
+    }
+}
+
+/// Probe every provider that isn't already being probed, all at once, and
+/// wait up to [`PROBE_DEADLINE`]. Answers that arrive are written back unless
+/// a [`forget`] happened since `generation`. Those that do not arrive in time
+/// are left out of the result, and their threads write back if they finish
+/// later.
 fn probe(providers: &[Arc<dyn AgentProvider>], generation: u64) -> HashMap<String, Option<String>> {
     let (tx, rx) = mpsc::channel::<(String, Option<String>)>();
+    let mut asked = 0;
     for p in providers {
+        let key = key_of(p.as_ref());
+        let Some(in_flight) = InFlight::claim(generation, &key) else {
+            continue;
+        };
+        asked += 1;
         let p = p.clone();
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let key = key_of(p.as_ref());
             let version = p.version();
             remember(&key, version.clone(), generation);
+            drop(in_flight);
             // The list may have stopped waiting; a closed channel is fine.
             let _ = tx.send((key, version));
         });
@@ -120,7 +155,7 @@ fn probe(providers: &[Arc<dyn AgentProvider>], generation: u64) -> HashMap<Strin
     drop(tx);
     let deadline = Instant::now() + PROBE_DEADLINE;
     let mut out = HashMap::new();
-    while out.len() < providers.len() {
+    while out.len() < asked {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok((key, version)) => {
@@ -137,6 +172,8 @@ fn remember(key: &str, version: Option<String>, generation: u64) {
     if store.generation != generation {
         return;
     }
+    // No answer this time doesn't erase the one a re-check was confirming.
+    let version = version.or_else(|| store.map.get(key).and_then(|e| e.version.clone()));
     store.map.insert(
         key.to_string(),
         Entry {
@@ -287,6 +324,94 @@ mod tests {
             assert_eq!(h.join().unwrap(), vec![Some("vc-test-shared 1.0".into())]);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_probe_still_running_is_not_started_again() {
+        let (a, calls) = slow("vc-test-in-flight", 600);
+        let generation = current_generation();
+        let first = {
+            let a = a.clone();
+            std::thread::spawn(move || probe(&[a], generation))
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(probe(&[a], generation).is_empty(), "waited on a second probe");
+        assert_eq!(first.join().unwrap().len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_recheck_without_an_answer_keeps_the_known_version() {
+        let key = "vc-test-keep\u{0}x";
+        let generation = current_generation();
+        remember(key, Some("1.0".into()), generation);
+        remember(key, None, generation);
+        let store = store().lock().unwrap();
+        assert_eq!(store.map[key].version.as_deref(), Some("1.0"));
+    }
+
+    /// A real binary behind the default `version()`.
+    #[cfg(unix)]
+    struct Binary {
+        path: String,
+    }
+
+    #[cfg(unix)]
+    impl AgentProvider for Binary {
+        fn id(&self) -> &str {
+            "vc-test-hung"
+        }
+        fn label(&self) -> &str {
+            "vc-test-hung"
+        }
+        fn bin_name(&self) -> &str {
+            &self.path
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn build_invocation(&self, _req: &InvokeRequest) -> Result<Invocation, String> {
+            Err("test provider".into())
+        }
+    }
+
+    // On 2026-11-21 a status poll listed the agents every 30 seconds while
+    // `cursor-agent --version` hung. Each list started one more, and twelve
+    // of them, each beside a git, lived for over three hours.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_probe_that_hangs_is_ended_and_not_started_again_by_each_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aura-version-hung-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agent");
+        let runs = dir.join("runs");
+        std::fs::write(&runs, "").unwrap();
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nsleep 75 &\necho $! >> \"$(dirname \"$0\")/runs\"\nwait\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let list: Vec<Arc<dyn AgentProvider>> = vec![Arc::new(Binary {
+            path: bin.to_string_lossy().into_owned(),
+        })];
+        for _ in 0..3 {
+            assert_eq!(versions(&list), vec![None]);
+        }
+
+        let started = std::fs::read_to_string(&runs).unwrap();
+        let pids: Vec<&str> = started.lines().collect();
+        assert_eq!(pids.len(), 1, "each list started another probe");
+        std::thread::sleep(Duration::from_millis(500));
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", pids[0]])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the probe's own child was left running");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

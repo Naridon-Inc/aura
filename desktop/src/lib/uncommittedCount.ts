@@ -7,18 +7,27 @@
 // so the next render is right. Nothing here writes to git.
 
 import { api } from "./api";
+import { windowActivity } from "./appActivity";
 
 const TTL_MS = 5_000;
 
 type Entry = { count: number; at: number; inflight: boolean };
 const cache = new Map<string, Entry>();
 
-/** Sync read. Null until the first refresh has answered. */
+/** Sync read. Null until the first refresh has answered.
+ *
+ *  The label is built on every render of every chat tab, menu open or not, so
+ *  a stale read here was a `git status` per chat project every few seconds —
+ *  with the window behind another app too. It refreshes only while the window
+ *  is in use, which is the only time the menu can be opened; the first render
+ *  after coming back brings it up to date. */
 export function peekUncommittedCount(root: string | null | undefined): number | null {
   if (!root) return null;
   const hit = cache.get(root);
   const stale = !hit || Date.now() - hit.at > TTL_MS;
-  if (stale && !hit?.inflight) void refreshUncommittedCount(root);
+  if (stale && !hit?.inflight && windowActivity.now() === "active") {
+    void refreshUncommittedCount(root);
+  }
   return hit ? hit.count : null;
 }
 

@@ -2937,12 +2937,17 @@ pub async fn aura_review_json(
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| "main".to_string());
 
-    let out = tokio::process::Command::new(crate::agent_event_listener::resolve_aura_bin())
-        .args(["pr-review", "--base", &base, "--json"])
-        .current_dir(&cwd)
-        .output()
-        .await
-        .map_err(|e| format!("failed to spawn aura pr-review: {}", e))?;
+    let out = crate::blocking::run({
+        let base = base.clone();
+        move || {
+            let mut cmd = std::process::Command::new(crate::agent_event_listener::resolve_aura_bin());
+            cmd.args(["pr-review", "--base", &base, "--json"]).current_dir(&cwd);
+            let job = format!("pr-review:{repo_root}@{base}");
+            crate::helper_budget::output(cmd, crate::helper_budget::Budget::heavy("Review", job, &cwd))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

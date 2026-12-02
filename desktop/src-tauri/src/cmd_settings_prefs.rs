@@ -260,10 +260,6 @@ pub struct HudPrefs {
     pub sidebar_width: f32,
     /// Sidebar panel content height in px. 320–900.
     pub sidebar_height: f32,
-    /// Whether the desk-pet perches on the pill and mirrors the live agent
-    /// status. Frontend-driven (a vendored OpenPets sprite, MIT); this field
-    /// only persists the choice. Default on.
-    pub pet: bool,
 }
 
 impl Default for HudPrefs {
@@ -274,7 +270,6 @@ impl Default for HudPrefs {
             opacity: 1.0,
             sidebar_width: 320.0,
             sidebar_height: 520.0,
-            pet: true,
         }
     }
 }

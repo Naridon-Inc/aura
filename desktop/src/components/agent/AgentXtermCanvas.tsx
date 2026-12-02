@@ -95,7 +95,10 @@ export function AgentXtermCanvas({ sessionId }: Props) {
       lineHeight: 1.25,
       cursorBlink: tprefs.cursor_blink,
       allowProposedApi: true,
-      scrollback: 50000,
+      // The Settings → Terminal scrollback, like the shell terminal. It was a
+      // fixed 50,000 lines here — a buffer that fills to tens of MB per pane
+      // over a long session, ten times what any other terminal keeps.
+      scrollback: tprefs.scrollback,
     });
     if (tprefs.bell) {
       term.onBell(() => playTerminalBell());

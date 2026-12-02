@@ -22,10 +22,13 @@ pub fn cloud_base_url(configured: Option<String>) -> String {
 
 /// Build a reqwest client that respects the accept_self_signed config for mothership TLS.
 fn build_cloud_client() -> reqwest::blocking::Client {
-    let config = ConfigManager::load();
+    cloud_client(ConfigManager::load().accept_self_signed)
+}
+
+pub(crate) fn cloud_client(accept_invalid_certs: bool) -> reqwest::blocking::Client {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10));
-    if config.accept_self_signed {
+    if accept_invalid_certs {
         builder = builder.danger_accept_invalid_certs(true);
     }
     builder.build().unwrap_or_else(|_| reqwest::blocking::Client::new())
@@ -262,7 +265,7 @@ impl LiveSyncWorker {
                 "branch": e.branch,
                 "file_path": e.file_path,
                 "changes": e.changes.iter().map(|c| {
-                    let rationale = c.rationale.clone().or_else(|| latest_prose.clone());
+                    let (rationale, summary) = event_text(e, c, latest_prose.as_deref());
                     json!({
                         "name": c.name,
                         "kind": c.kind,
@@ -271,7 +274,7 @@ impl LiveSyncWorker {
                         "new_hash": c.new_hash,
                         "dependencies": c.dependencies,
                         "rationale": rationale,
-                        "summary": c.summary,
+                        "summary": summary,
                     })
                 }).collect::<Vec<_>>(),
             })
@@ -352,9 +355,12 @@ impl LiveSyncWorker {
                 // later waves (W2+) to handle.
                 _ => continue,
             };
+            let Some(body) = crate::outbox::sendable_body(&loaded.entry) else {
+                continue; // held, and silent: this runs every few seconds
+            };
             match self.client.post(&url)
                 .header("Authorization", format!("Bearer {}", self.cloud_token))
-                .json(&loaded.entry.body)
+                .json(&body)
                 .send()
             {
                 Ok(resp) if resp.status().is_success() => {
@@ -1296,7 +1302,7 @@ enum SpliceResult {
     Conflict(String),
 }
 
-fn is_ident_char(c: char) -> bool {
+pub(crate) fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
@@ -1304,7 +1310,7 @@ fn is_ident_char(c: char) -> bool {
 /// (`pub`, `async`, `export`, `default`) always sit in front of one of these,
 /// so matching the base keyword as a whole word covers `pub fn`, `async fn`,
 /// `export const`, `export default function`, etc. without enumerating them.
-const DEF_KEYWORDS: &[&str] = &[
+pub(crate) const DEF_KEYWORDS: &[&str] = &[
     "fn", "function", "def", "class", "struct", "impl", "enum", "const", "let",
 ];
 
@@ -1320,7 +1326,7 @@ const DEF_KEYWORDS: &[&str] = &[
 /// whitespace, or end-of-line) keeps `handle` from ever matching
 /// `handle_request`, and the left boundary keeps `fn` from matching a `myfn`
 /// suffix or the word inside a string/comment tail.
-fn defines_symbol(trimmed: &str, name: &str) -> bool {
+pub(crate) fn defines_symbol(trimmed: &str, name: &str) -> bool {
     if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with('#') {
         return false;
     }
@@ -1629,50 +1635,15 @@ fn print_mothership_line(status: MothershipStatus) -> bool {
 }
 
 // ─── Sentinel Zones (P2P) ──────────────────────────────────────────────────
+// Claiming lives in `team_zones::share_claim`, shared by the CLI and the MCP
+// tool; what follows lists, checks and releases.
 
-pub fn create_remote_zone(patterns: &[String], mode: &str, label: Option<&str>) -> Result<serde_json::Value, String> {
-    let config = ConfigManager::load();
-    let token = crate::cloud_endpoint::token(config.cloud_api_token.as_deref())
-        .ok_or_else(|| "No cloud token configured".to_string())?;
-    let cloud_url = crate::cloud_endpoint::origin_or(config.cloud_url.as_deref(), "https://auravcs.com");
-    let url = format!("{}/api/v1/live/zones", cloud_url.trim_end_matches('/'));
-
-    let mut body = json!({
-        "repo_full_name": repo_name(),
-        "patterns": patterns,
-        "mode": mode,
-    });
-    if let Some(l) = label {
-        body["label"] = json!(l);
-    }
-
-    let client = build_cloud_client();
-    let resp = client.post(&url)
-        .header("Authorization", format!("Bearer {}", token))
-        .json(&body)
-        .send()
-        .map_err(|e| format!("Cloud unreachable: {}", e))?;
-    decode_cloud_json(resp)
-}
-
-/// Turn a response into JSON, or into a sentence that says what went wrong.
-///
-/// `resp.json()` on its own reports the *decode* failure, which for any non-2xx
-/// is a description of the wrong problem: a cloud that doesn't serve this
-/// endpoint answered "Invalid response: error decoding response body", and the
-/// 404 underneath it never reached the user. Status first, then decode.
+/// Turn a response into JSON, or into a sentence that says what went wrong:
+/// signed out, not in the team, no access to this repo, or a cloud too old for
+/// the route — see `team_zones::refusal`, which reads the body to tell them
+/// apart.
 fn decode_cloud_json(resp: reqwest::blocking::Response) -> Result<serde_json::Value, String> {
-    let status = resp.status();
-    if !status.is_success() {
-        let hint = match status.as_u16() {
-            401 | 403 => " — sign in again with `aura connect`",
-            404 => " — this cloud doesn't serve that endpoint",
-            _ => "",
-        };
-        return Err(format!("HTTP {}{}", status.as_u16(), hint));
-    }
-    resp.json::<serde_json::Value>()
-        .map_err(|e| format!("Invalid response: {}", e))
+    crate::team_zones::refusal::read(resp).map_err(|r| r.message)
 }
 
 pub fn fetch_remote_zones() -> Result<serde_json::Value, String> {
@@ -1680,7 +1651,11 @@ pub fn fetch_remote_zones() -> Result<serde_json::Value, String> {
     let token = crate::cloud_endpoint::token(config.cloud_api_token.as_deref())
         .ok_or_else(|| "No cloud token configured".to_string())?;
     let cloud_url = crate::cloud_endpoint::origin_or(config.cloud_url.as_deref(), "https://auravcs.com");
-    let url = format!("{}/api/v1/live/zones?repo={}", cloud_url.trim_end_matches('/'), repo_name());
+    let url = format!(
+        "{}/api/v1/live/zones?repo={}",
+        cloud_url.trim_end_matches('/'),
+        crate::mcp::percent_encode_unreserved(&crate::team_zones::zone_repo()),
+    );
 
     let client = build_cloud_client();
     let resp = client.get(&url)
@@ -1690,17 +1665,50 @@ pub fn fetch_remote_zones() -> Result<serde_json::Value, String> {
     decode_cloud_json(resp)
 }
 
+/// Ask the cloud whether someone else's zone covers `file_path`. Inside the
+/// resident a recent answer is served from memory instead (at most
+/// `resident::zones::FRESH_FOR` old); everywhere else this is one request.
 pub fn check_remote_zone(file_path: &str) -> Result<serde_json::Value, String> {
+    crate::resident::zones::answer(&zone_check_request(file_path)?)
+}
+
+/// The request a zone check for `file_path` sends, without sending it.
+fn zone_check_request(file_path: &str) -> Result<crate::resident::zones::ZoneRequest, String> {
     let config = ConfigManager::load();
     let token = crate::cloud_endpoint::token(config.cloud_api_token.as_deref())
         .ok_or_else(|| "No cloud token configured".to_string())?;
     let cloud_url = crate::cloud_endpoint::origin_or(config.cloud_url.as_deref(), "https://auravcs.com");
-    let url = format!("{}/api/v1/live/zones/check?repo={}&file_path={}",
-        cloud_url.trim_end_matches('/'), repo_name(), file_path);
+    // Repo-relative, as zones are claimed: an absolute path names this
+    // checkout, which no teammate's pattern can match.
+    let url = zone_check_url(
+        &cloud_url,
+        &crate::team_zones::zone_repo(),
+        &crate::worktree::paths::repo_relative(file_path),
+    );
+    Ok(crate::resident::zones::ZoneRequest {
+        url,
+        token,
+        accept_invalid_certs: config.accept_self_signed,
+    })
+}
 
-    let client = build_cloud_client();
-    let resp = client.get(&url)
-        .header("Authorization", format!("Bearer {}", token))
+/// The zone check URL. Both values are encoded: a repo is `owner/name`, and a
+/// file may hold `&`, `#`, `+` or a space, any of which would otherwise cut the
+/// query short or change what the server reads.
+pub(crate) fn zone_check_url(cloud_url: &str, repo: &str, file_path: &str) -> String {
+    format!(
+        "{}/api/v1/live/zones/check?repo={}&file_path={}",
+        cloud_url.trim_end_matches('/'),
+        crate::mcp::percent_encode_unreserved(repo),
+        crate::mcp::percent_encode_unreserved(file_path),
+    )
+}
+
+/// Send a zone check and read its answer.
+pub(crate) fn send_zone_request(request: &crate::resident::zones::ZoneRequest) -> Result<serde_json::Value, String> {
+    let client = cloud_client(request.accept_invalid_certs);
+    let resp = client.get(&request.url)
+        .header("Authorization", format!("Bearer {}", request.token))
         .send()
         .map_err(|e| format!("Cloud unreachable: {}", e))?;
     decode_cloud_json(resp)
@@ -1711,14 +1719,29 @@ pub fn delete_remote_zone(zone_id: &str) -> Result<serde_json::Value, String> {
     let token = crate::cloud_endpoint::token(config.cloud_api_token.as_deref())
         .ok_or_else(|| "No cloud token configured".to_string())?;
     let cloud_url = crate::cloud_endpoint::origin_or(config.cloud_url.as_deref(), "https://auravcs.com");
-    let url = format!("{}/api/v1/live/zones/{}", cloud_url.trim_end_matches('/'), zone_id);
+    let url = format!(
+        "{}/api/v1/live/zones/{}",
+        cloud_url.trim_end_matches('/'),
+        crate::mcp::percent_encode_unreserved(zone_id),
+    );
 
     let client = build_cloud_client();
     let resp = client.delete(&url)
         .header("Authorization", format!("Bearer {}", token))
         .send()
         .map_err(|e| format!("Cloud unreachable: {}", e))?;
-    decode_cloud_json(resp)
+    released_or_not(decode_cloud_json(resp)?)
+}
+
+/// A release that removed nothing is not a release. The hosted cloud answers
+/// 404 for that; a self-hosted `aura host` answers 200 with `deleted: false`,
+/// which read as success here and printed "released on the team board" for a
+/// zone that was never there.
+fn released_or_not(answer: serde_json::Value) -> Result<serde_json::Value, String> {
+    if answer.get("deleted").and_then(|d| d.as_bool()) == Some(false) {
+        return Err("no zone by that id on the team board".to_string());
+    }
+    Ok(answer)
 }
 
 // ─── Team Knowledge (P2P) ──────────────────────────────────────────────────
@@ -2091,19 +2114,11 @@ mod intent_tests {
             .unwrap()
             .as_secs();
         // Old prose entry (still within window).
-        writeln!(
-            f,
-            r#"{{"intent":"Rewired auth middleware","timestamp":{}}}"#,
-            now - 60
-        )
-        .unwrap();
+        writeln!(f, "{}", marked("Rewired auth middleware", now - 60)).unwrap();
         // Newer fallback-shape summary — must be skipped.
-        writeln!(
-            f,
-            r#"{{"intent":"1 modified: foo in bar.rs","timestamp":{}}}"#,
-            now - 10
-        )
-        .unwrap();
+        writeln!(f, "{}", marked("1 modified: foo in bar.rs", now - 10)).unwrap();
+        // Newer still, but text nobody marked is never sent.
+        writeln!(f, r#"{{"intent":"FAKE7731 what I typed","timestamp":{}}}"#, now - 5).unwrap();
         drop(f);
 
         let got = read_latest_intent_prose_in(&tmp, 30 * 60);
@@ -2116,15 +2131,45 @@ mod intent_tests {
         let tmp = setup_tempdir();
         let path = tmp.join(".aura/intent_log.jsonl");
         let mut f = std::fs::File::create(&path).unwrap();
-        writeln!(
-            f,
-            r#"{{"intent":"Very old prose","timestamp":100}}"#
-        )
-        .unwrap();
+        writeln!(f, "{}", marked("Very old prose", 100)).unwrap();
         drop(f);
 
         assert!(read_latest_intent_prose_in(&tmp, 60).is_none());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn marked(intent: &str, timestamp: u64) -> serde_json::Value {
+        let mut row = serde_json::json!({"intent": intent, "timestamp": timestamp});
+        crate::text_policy::stamp(&mut row);
+        row
+    }
+
+    #[test]
+    fn a_millisecond_row_goes_stale_and_an_undated_one_is_not_sent() {
+        let tmp = setup_tempdir();
+        let log = tmp.join(".aura/intent_log.jsonl");
+        std::fs::write(&log, format!("{}\n", marked("Old", 1_600_000_000_000))).unwrap();
+        assert!(read_latest_intent_prose_in(&tmp, 60).is_none());
+        std::fs::write(&log, format!("{}\n", marked("Undated", 0))).unwrap();
+        assert!(read_latest_intent_prose_in(&tmp, 60).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_event_an_older_version_buffered_sends_none_of_its_text() {
+        let mut event: crate::live_events::LiveEvent = serde_json::from_value(serde_json::json!({
+            "event_id": "e", "timestamp": 1, "user": "u", "branch": "b", "repo": "r", "file_path": "a.rs",
+            "changes": [{"name": "f", "kind": "function", "change_type": crate::live_events::ChangeType::Modified,
+                "dependencies": [], "rationale": "FAKE7731", "summary": "FAKE7731"}],
+        }))
+        .unwrap();
+        let change = event.changes[0].clone();
+        assert_eq!(super::event_text(&event, &change, Some("marked")), (Some("marked".into()), None));
+        assert_eq!(super::event_text(&event, &change, None), (None, None));
+
+        event.text_checked = true;
+        let kept = (Some("FAKE7731".to_string()), Some("FAKE7731".to_string()));
+        assert_eq!(super::event_text(&event, &change, None), kept);
     }
 
     #[test]
@@ -2161,17 +2206,42 @@ pub fn read_latest_intent_prose_in(root: &std::path::Path, max_age_secs: u64) ->
             Ok(v) => v,
             Err(_) => continue,
         };
-        let ts = v["timestamp"].as_u64().unwrap_or(0);
+        // Some writers stamp milliseconds, which would never read as stale.
+        let ts = match v["timestamp"].as_u64().unwrap_or(0) {
+            ms if ms > 10_000_000_000 => ms / 1000,
+            secs => secs,
+        };
         if ts > 0 && now.saturating_sub(ts) > max_age_secs {
             return None; // freshest entry already stale → no override
         }
-        let intent = v["intent"].as_str().unwrap_or("").trim().to_string();
-        if intent.is_empty() || fallback_shape.is_match(&intent) {
+        if ts == 0 {
+            continue; // no telling how old it is
+        }
+        // This text is sent, so only a marked row's will do.
+        let Some(intent) = crate::text_policy::sendable_intent(&v) else {
+            continue;
+        };
+        if fallback_shape.is_match(intent) {
             continue;
         }
-        return Some(intent);
+        return Some(intent.to_string());
     }
     None
+}
+
+/// The text sent beside one change. An event buffered by an older version may
+/// have had its text written from a prompt, so it keeps only the fallback.
+fn event_text(
+    event: &crate::live_events::LiveEvent,
+    change: &crate::live_events::FunctionChange,
+    latest_prose: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let (rationale, summary) = if event.text_checked {
+        (change.rationale.clone(), change.summary.clone())
+    } else {
+        (None, None)
+    };
+    (rationale.or_else(|| latest_prose.map(str::to_string)), summary)
 }
 
 #[cfg(test)]
@@ -2414,5 +2484,30 @@ mod local_record_tests {
 
         assert!(record < privacy, "the privacy gate must not decide whether a rewind has a history");
         assert!(record < token, "a repo with no cloud token still records its own function history");
+    }
+}
+
+#[cfg(test)]
+mod zone_url_tests {
+    use super::{released_or_not, zone_check_url};
+
+    #[test]
+    fn a_zone_check_url_encodes_the_repo_and_the_file() {
+        assert_eq!(
+            zone_check_url("https://cloud.example/", "Owner/Repo", "src/auth/login.rs"),
+            "https://cloud.example/api/v1/live/zones/check?repo=Owner%2FRepo&file_path=src%2Fauth%2Flogin.rs",
+        );
+        // Each of these would otherwise end the value early or change it.
+        let url = zone_check_url("https://c", "o/r", "a b&file_path=x#y+z?.rs");
+        assert_eq!(url, "https://c/api/v1/live/zones/check?repo=o%2Fr&file_path=a%20b%26file_path%3Dx%23y%2Bz%3F.rs");
+        assert_eq!(url.matches('&').count(), 1, "one separator, the one between the two values");
+    }
+
+    #[test]
+    fn a_release_that_removed_nothing_is_not_a_release() {
+        assert!(released_or_not(serde_json::json!({"status": "ok", "deleted": false})).is_err());
+        assert!(released_or_not(serde_json::json!({"status": "ok", "deleted": true})).is_ok());
+        // An answer that does not say is taken at its word, as before.
+        assert!(released_or_not(serde_json::json!({"status": "ok"})).is_ok());
     }
 }

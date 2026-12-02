@@ -248,6 +248,7 @@ pub fn bring_branch(repo_root: &str, branch: &str) -> Result<BroughtWorktree, St
             git(&repo, &["worktree", "add", "--quiet", &target, branch])?;
             track(Path::new(&target), branch);
             let _ = crate::nested_repos::create_nested_worktrees(&repo, Path::new(&target), Some(branch));
+            crate::warm_start::warm_detached(&repo, Path::new(&target));
             Ok(made(target, fast_forward, true))
         }
         BringStep::AddFromRemote => {
@@ -255,6 +256,7 @@ pub fn bring_branch(repo_root: &str, branch: &str) -> Result<BroughtWorktree, St
             git(&repo, &["worktree", "add", "--quiet", "--no-track", "-b", branch, &target, &remote_ref])?;
             track(Path::new(&target), branch);
             let _ = crate::nested_repos::create_nested_worktrees(&repo, Path::new(&target), Some(branch));
+            crate::warm_start::warm_detached(&repo, Path::new(&target));
             Ok(made(target, false, true))
         }
     }

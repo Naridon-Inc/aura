@@ -6,7 +6,35 @@ pub type SemanticHash = String;
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DependencyUri {
     pub name: String,
+    /// Where the dependency is defined — present only when that is actually
+    /// known. Absent means "resolved by name only", and graph confidence reads
+    /// it that way.
+    ///
+    /// Left out of the JSON when unknown: every checkpoint carries hundreds of
+    /// thousands of these, so a null per dependency is real weight.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_location"
+    )]
     pub uri: Option<String>,
+}
+
+/// Checkpoints written before 0.20.5 stored a made-up location for every
+/// dependency the parser could not resolve: `file://<cwd>/unknown.rs` for each
+/// call, `system://import` for each import. Neither names a real place, and
+/// both made every edge look resolved. Read them as what they always were —
+/// unknown — so an old note and a new one describe the same edge the same way.
+pub fn is_placeholder_location(uri: &str) -> bool {
+    uri == "system://import" || (uri.starts_with("file://") && uri.ends_with("/unknown.rs"))
+}
+
+fn known_location<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(raw.filter(|uri| !is_placeholder_location(uri)))
 }
 
 /// Represents a single node in the Abstract Syntax Tree (AST).
@@ -84,4 +112,47 @@ pub struct AgentConfig {
     pub agent_name: String,     // e.g., "Aider", "Cursor", "AutoGPT"
     pub local_port: u16,        // Port the agent is communicating over
     pub capabilities: Vec<String>,
+}
+
+#[cfg(test)]
+mod dependency_location_tests {
+    use super::DependencyUri;
+
+    #[test]
+    fn a_placeholder_location_from_an_old_note_reads_as_unknown() {
+        let call: DependencyUri = serde_json::from_str(
+            r#"{"name":"helper","uri":"file:///Users/someone/work/repo/unknown.rs"}"#,
+        )
+        .unwrap();
+        assert_eq!(call.name, "helper");
+        assert!(call.uri.is_none());
+
+        let import: DependencyUri =
+            serde_json::from_str(r#"{"name":"use std::fs;","uri":"system://import"}"#).unwrap();
+        assert!(import.uri.is_none());
+    }
+
+    #[test]
+    fn a_real_location_survives_the_read() {
+        let dep: DependencyUri =
+            serde_json::from_str(r#"{"name":"check_acl","uri":"lsp://src/acl.rs#check_acl"}"#)
+                .unwrap();
+        assert_eq!(dep.uri.as_deref(), Some("lsp://src/acl.rs#check_acl"));
+    }
+
+    #[test]
+    fn null_and_missing_locations_both_read_as_unknown() {
+        let null: DependencyUri = serde_json::from_str(r#"{"name":"a","uri":null}"#).unwrap();
+        let missing: DependencyUri = serde_json::from_str(r#"{"name":"a"}"#).unwrap();
+        assert!(null.uri.is_none());
+        assert!(missing.uri.is_none());
+    }
+
+    #[test]
+    fn an_unknown_location_is_left_out_of_the_json() {
+        let dep = DependencyUri { name: "helper".into(), uri: None };
+        assert_eq!(serde_json::to_string(&dep).unwrap(), r#"{"name":"helper"}"#);
+        let known = DependencyUri { name: "x".into(), uri: Some("lsp://a.rs#x".into()) };
+        assert_eq!(serde_json::to_string(&known).unwrap(), r#"{"name":"x","uri":"lsp://a.rs#x"}"#);
+    }
 }

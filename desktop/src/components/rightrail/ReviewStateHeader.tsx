@@ -18,7 +18,7 @@ import {
   retryPrList,
   subscribePrList,
 } from "../../lib/prsCache";
-import { useDocumentVisibility } from "../../lib/useDocumentVisibility";
+import { periodFor, useAppActivity } from "../../lib/appActivity";
 import { useOnline } from "../../lib/useOnline";
 import { setWorkspaceArchived } from "../../lib/workspaceCustomization";
 import { openExternal } from "../../lib/openExternal";
@@ -71,7 +71,8 @@ export function ReviewStateHeader({ repoRoot, conflictsCount, onGoToChanges }: P
   const chats = useGitChats(repoRoot);
   const editor = useEditorStore();
   const [tick, setTick] = useState(0);
-  const visible = useDocumentVisibility();
+  // Each poll runs git twice; slower behind another app, none while hidden.
+  const every = periodFor(useAppActivity(), POLL_MS);
   const online = useOnline();
 
   // Poll ahead/behind + the uncommitted count (uncommitted-vs-HEAD, so a
@@ -93,16 +94,14 @@ export function ReviewStateHeader({ repoRoot, conflictsCount, onGoToChanges }: P
         // when there is none. Never fall back to a zeroed read.
       }
     }
+    if (every === null) return;
     void poll();
-    if (!visible) return () => {
-      cancelled = true;
-    };
-    const id = window.setInterval(poll, POLL_MS);
+    const id = window.setInterval(poll, every);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [repoRoot, visible, tick]);
+  }, [repoRoot, every, tick]);
 
   // PR list — SWR cache, shared with the Checks tab (no double-fetch).
   useEffect(() => {

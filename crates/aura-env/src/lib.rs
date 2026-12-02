@@ -85,6 +85,7 @@
 //! | [`plan`] | [`EnvSpec`] → the ordered [`Step`]s that realise it |
 //! | [`drive`] | the pump: which command next, and what its answer meant |
 //! | [`lock`] | sign, verify, and the trust verdict a place acts on |
+//! | [`warm`] | a new workspace's build folders, shared from the checkout it came from |
 
 pub mod drive;
 pub mod lock;
@@ -92,6 +93,7 @@ pub mod managers;
 pub mod parse;
 pub mod plan;
 pub mod spec;
+pub mod warm;
 
 pub use drive::{Ask, EnvReport, Phase, Run, StepOutcome, StepState};
 pub use lock::{
@@ -104,3 +106,4 @@ pub use parse::{
 };
 pub use plan::{plan, teardown, Plan, PlanError, Scope, Step, StepKind};
 pub use spec::{EnvSpec, Lifecycle, Network, Package, Service, Tool, Toolchain, SPEC_SCHEMA};
+pub use warm::{stage, trash, warm, with_checkout, Staged, WarmReport};

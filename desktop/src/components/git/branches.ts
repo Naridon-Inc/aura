@@ -6,6 +6,7 @@
 // its own chrome over the same state machine.
 
 import { useEffect, useState } from "react";
+import { periodFor, useAppActivity } from "../../lib/appActivity";
 import type { GitBranchInfo } from "../../lib/api";
 // Through the place seam, not `api` directly: a workspace standing in a
 // machine switches branches on the box's checkout (AURA-1306).
@@ -45,6 +46,7 @@ export function useBranches(
 ): UseBranches {
   const poll = opts.poll ?? false;
   const [current, setCurrent] = useState<string | null>(null);
+  const every = periodFor(useAppActivity(), 10000);
   const [branches, setBranches] = useState<GitBranchInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -65,15 +67,16 @@ export function useBranches(
       }
     };
     void read();
-    if (!poll) return () => void (cancelled = true);
+    if (!poll || every === null) return () => void (cancelled = true);
     // In-app checkouts set `current` optimistically below, so this cadence
-    // only covers branch moves made outside the app.
-    const id = window.setInterval(read, 10000);
+    // only covers branch moves made outside the app — slower behind another
+    // app, none while the window is hidden.
+    const id = window.setInterval(read, every);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [repoRoot, poll]);
+  }, [repoRoot, poll, every]);
 
   async function loadBranches() {
     if (!repoRoot) return;

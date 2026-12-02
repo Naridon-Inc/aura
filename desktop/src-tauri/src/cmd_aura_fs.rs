@@ -1625,11 +1625,13 @@ pub async fn aura_semantic_outline(
     crate::blocking::run(move || {
         // Try the CLI first.
         let cwd = PathBuf::from(&repo_root);
-        if let Ok(out) = std::process::Command::new(crate::agent_event_listener::resolve_aura_bin())
-            .args(["semantic", "outline", &file])
-            .current_dir(&cwd)
-            .output()
-        {
+        let mut cmd = std::process::Command::new(crate::agent_event_listener::resolve_aura_bin());
+        cmd.args(["semantic", "outline", &file]).current_dir(&cwd);
+        // The rail shows one file's outline; opening another replaces it. A
+        // stopped run falls back to the regex outline below.
+        let job = format!("outline:{repo_root}");
+        let budget = crate::helper_budget::Budget::light("Outline", job, &cwd);
+        if let Ok(out) = crate::helper_budget::output(cmd, budget) {
             if out.status.success() {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 let mut nodes = Vec::new();

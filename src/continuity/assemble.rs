@@ -5,7 +5,7 @@
 //! Sources:
 //!   - intent log     → `intent_query::read_all_rows` (.aura/intent_log.jsonl)
 //!   - session digest → `SessionManager::get_active_session` + transcript
-//!   - touched nodes  → `CheckpointStore::get_all_checkpoints` (git notes)
+//!   - touched nodes  → the newest checkpoints, via `checkpoint_walk` (git notes)
 //!   - working tree   → `git2` status + diff stats
 //!   - memory         → `MemoryManager::compact_summary`
 //!
@@ -14,14 +14,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use git2::{DiffOptions, Repository, Status, StatusOptions};
 
 use super::model::*;
 use super::AssembleOpts;
 use crate::checkpoint::CheckpointStore;
+use crate::checkpoint_stream::NodeFlow;
+use crate::checkpoint_walk::{self, Note, Oversized, ReadBudget, Visit};
 use crate::intent_query::read_all_rows;
+use crate::models::AstNode;
+use crate::savepoint::ReadError;
 use crate::memory::MemoryManager;
 use crate::session::SessionManager;
 
@@ -125,17 +129,24 @@ fn recent_intents(since_hours: i64, limit: usize) -> Vec<IntentBrief> {
         .collect()
 }
 
+/// How long reading the recent checkpoints may take.
+const TOUCHED_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Function/class nodes touched by the most recent checkpoints, deduped
 /// by `node_id` (keeping the newest, since checkpoints are timestamp-desc)
 /// and tagged with the intent that changed them.
 ///
+/// A save point built on the one before it knows which files it changed,
+/// and only those files are read: they are what it touched. A checkpoint
+/// that does not know — a legacy note, or the first save point — offers
+/// every node it holds, as every checkpoint did before.
+///
 /// Only *definition* nodes survive (functions, methods, classes, …) — a
-/// checkpoint re-parses the whole file, so its `ast_nodes` also carry every
+/// checkpoint re-parses the whole file, so its nodes also carry every
 /// `let`/`const` binding. Those local declarators are pure noise in a
 /// "functions in play" digest, so they're filtered out. The per-node intent
 /// is truncated because a checkpoint's intent repeats across all its nodes.
 fn touched_nodes(repo: &Repository, checkpoint_limit: usize, node_cap: usize) -> Vec<NodeState> {
-    let checkpoints = CheckpointStore::latest_checkpoints(repo, checkpoint_limit).unwrap_or_default();
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<NodeState> = Vec::new();
 
@@ -143,20 +154,10 @@ fn touched_nodes(repo: &Repository, checkpoint_limit: usize, node_cap: usize) ->
     // has (deleted or renamed since). For each file, the newest checkpoint
     // that parsed it is the authority on which node_ids still exist — a
     // citation absent there is stale and must not be handed to the next
-    // brain as a live location.
+    // brain as a live location. Checkpoints are read newest first, so a
+    // file's authority is always claimed before any older node of it is
+    // judged.
     let mut authority: HashMap<String, HashSet<String>> = HashMap::new();
-    for cp in checkpoints.iter().take(checkpoint_limit) {
-        let mut by_file: HashMap<&str, HashSet<String>> = HashMap::new();
-        for node in &cp.ast_nodes {
-            if let Some(f) = node.file_path.as_deref() {
-                by_file.entry(f).or_default().insert(node.node_id.clone());
-            }
-        }
-        for (f, ids) in by_file {
-            // Checkpoints walk newest-first, so first claim per file wins.
-            authority.entry(f.to_string()).or_insert(ids);
-        }
-    }
 
     // Checkpoints only know what was true when they were taken; the
     // carryover claims to describe the exact present moment. So a cited
@@ -164,10 +165,27 @@ fn touched_nodes(repo: &Repository, checkpoint_limit: usize, node_cap: usize) ->
     // still contains the identifier. Bounded by node_cap, cached per file.
     let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
 
-    for cp in checkpoints.iter().take(checkpoint_limit) {
-        for node in &cp.ast_nodes {
+    if checkpoint_limit == 0 || node_cap == 0 {
+        return out;
+    }
+    // The order decides authority, so an oversized checkpoint ends the walk
+    // rather than letting an older one speak for its files.
+    let budget = ReadBudget {
+        max_checkpoints: checkpoint_limit,
+        max_note_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+        max_total_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+        deadline: Some(Instant::now() + TOUCHED_DEADLINE),
+        oversized: Oversized::Stop,
+    };
+    checkpoint_walk::walk_recent(repo, CheckpointStore::NOTES_REF, &budget, |note| {
+        let Ok(header) = note.header() else { return Visit::Unreadable };
+        let Ok((claims, nodes)) = touched_by(note) else { return Visit::Unreadable };
+        for (file, ids) in claims {
+            authority.entry(file).or_insert(ids);
+        }
+        for node in nodes {
             if out.len() >= node_cap {
-                return out;
+                return Visit::Enough;
             }
             if !is_definition_kind(&node.kind) {
                 continue;
@@ -192,20 +210,59 @@ fn touched_nodes(repo: &Repository, checkpoint_limit: usize, node_cap: usize) ->
                 continue;
             }
             out.push(NodeState {
-                node_id: node.node_id.clone(),
-                identifier: node.identifier.clone(),
-                kind: node.kind.clone(),
-                file_path: node.file_path.clone(),
+                node_id: node.node_id,
+                identifier: node.identifier,
+                kind: node.kind,
+                file_path: node.file_path,
                 start_line: node.start_line,
                 end_line: node.end_line,
-                signature: node.signature.clone(),
+                signature: node.signature,
                 is_stub: node.is_stub,
-                intent: truncate(&cp.intent, 200),
-                at: cp.written_at_ms(),
+                intent: truncate(&header.intent, 200),
+                at: header.written_at_ms(),
             });
         }
-    }
+        if out.len() >= node_cap {
+            Visit::Enough
+        } else {
+            Visit::Used
+        }
+    });
     out
+}
+
+/// What one checkpoint touched: the files it speaks for, each with the
+/// node ids it holds there, and its nodes in order. A save point built on
+/// another speaks for the files it changed — a file it deleted, with no
+/// ids; any other checkpoint for every file it holds.
+type Touched = (Vec<(String, HashSet<String>)>, Vec<AstNode>);
+
+fn touched_by(note: &Note<'_, '_>) -> Result<Touched, ReadError> {
+    let mut claims: Vec<(String, HashSet<String>)> = Vec::new();
+    let mut nodes: Vec<AstNode> = Vec::new();
+    if let Some(changes) = note.point.changes()? {
+        for change in changes {
+            let fresh: Vec<AstNode> = match change.new {
+                Some(piece) => note.point.piece_nodes(note.budget, piece)?,
+                None => Vec::new(),
+            };
+            claims.push((change.path, fresh.iter().map(|n| n.node_id.clone()).collect()));
+            nodes.extend(fresh);
+        }
+        return Ok((claims, nodes));
+    }
+    note.nodes::<AstNode>(&mut |node| {
+        nodes.push(node);
+        NodeFlow::More
+    })?;
+    let mut by_file: HashMap<&str, HashSet<String>> = HashMap::new();
+    for node in &nodes {
+        if let Some(f) = node.file_path.as_deref() {
+            by_file.entry(f).or_default().insert(node.node_id.clone());
+        }
+    }
+    claims.extend(by_file.into_iter().map(|(f, ids)| (f.to_string(), ids)));
+    Ok((claims, nodes))
 }
 
 /// True for AST node kinds that name a callable/type *definition* worth

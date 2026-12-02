@@ -60,6 +60,13 @@ describe("the three ways", () => {
     const html = renderToStaticMarkup(<Ways way="own" onPick={none} />);
     expect(html.match(/aria-checked="true"/g)?.length).toBe(1);
   });
+  test("in a browser tab, which can't be the computer, there are two", () => {
+    const html = renderToStaticMarkup(<Ways way={null} onPick={none} here={false} />);
+    expect(html).toContain("Get one from Aura");
+    expect(html).toContain("Use a computer you have");
+    expect(html).not.toContain("Use this computer");
+    expect(html.match(/role="radio"/g)?.length).toBe(2);
+  });
 });
 
 describe("a computer you have", () => {

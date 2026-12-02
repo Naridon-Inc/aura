@@ -66,10 +66,11 @@ export function useMomentSymbols(repoRoot: string, files: IntentChangesetFile[])
       return;
     }
     setResolving(true);
+    const leave = new AbortController();
     // Through changeNoteCache — the Changes and Summary tabs read these same
     // per-commit reports. A report that fails is dropped from the map, not
     // allowed to fail the whole resolve.
-    Promise.all(shas.map((sha) => fetchChangeNoteReport(repoRoot, sha).catch(() => null)))
+    Promise.all(shas.map((sha) => fetchChangeNoteReport(repoRoot, sha, leave.signal).catch(() => null)))
       .then((reports) => {
         if (!alive) return;
         const map = new Map<string, ChangedSymbol[]>();
@@ -86,6 +87,7 @@ export function useMomentSymbols(repoRoot: string, files: IntentChangesetFile[])
       });
     return () => {
       alive = false;
+      leave.abort();
     };
   }, [repoRoot, files]);
   return { symbolsByPath, resolving };

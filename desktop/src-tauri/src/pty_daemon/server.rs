@@ -283,6 +283,7 @@ fn session_info(id: &str, sess: &Session) -> SessionInfo {
         kind: sess.kind,
         label: sess.label.clone(),
         cwd: sess.cwd.clone(),
+        pid: sess.child.try_lock().ok().and_then(|c| c.process_id()),
     }
 }
 

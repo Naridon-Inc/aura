@@ -195,12 +195,13 @@ fn prove_goals(
 }
 
 /// The most recent reason the agent logged — the WHY behind this commit.
+/// It is handed to a model, so only text that may be sent counts.
 fn latest_intent(root: &Path) -> Option<String> {
     let p = root.join(".aura").join("intent_log.jsonl");
     let raw = std::fs::read_to_string(&p).ok()?;
     let last = raw.lines().filter(|l| !l.trim().is_empty()).last()?;
     let v: serde_json::Value = serde_json::from_str(last).ok()?;
-    v.get("intent").and_then(|i| i.as_str()).map(|s| s.to_string())
+    crate::text_policy::sendable_intent(&v).map(str::to_string)
 }
 
 fn task_title(root: &Path, uuid: &str) -> Option<String> {
@@ -223,8 +224,18 @@ mod tests {
     fn write_intent(root: &Path, intent: &str) {
         let dir = root.join(".aura");
         std::fs::create_dir_all(&dir).unwrap();
-        let line = serde_json::json!({ "agent_id": "claude", "intent": intent }).to_string();
-        std::fs::write(dir.join("intent_log.jsonl"), format!("{line}\n")).unwrap();
+        let mut row = serde_json::json!({ "agent_id": "claude", "intent": intent });
+        crate::text_policy::stamp(&mut row);
+        std::fs::write(dir.join("intent_log.jsonl"), format!("{row}\n")).unwrap();
+    }
+
+    #[test]
+    fn unmarked_text_is_not_handed_to_a_model() {
+        let work = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(work.path().join(".aura")).unwrap();
+        let row = serde_json::json!({ "agent_id": "claude", "intent": "FAKE7731 typed" });
+        std::fs::write(work.path().join(".aura/intent_log.jsonl"), format!("{row}\n")).unwrap();
+        assert_eq!(super::latest_intent(work.path()), None);
     }
 
     /// Three crew loops run in three worktrees and all record their proofs into

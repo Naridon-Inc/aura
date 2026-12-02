@@ -17,10 +17,13 @@
 import { useEffect, useState } from "react";
 
 import { api, type CloudJob } from "./api";
+import { periodFor, windowActivity } from "./appActivity";
 import { onOrgChanged } from "./cloudOrgs";
 
-/** Cloud state changes at human speed and every read is a network round-trip,
- *  so this is deliberately slow. The event below is what makes it feel live. */
+/** Cloud state changes at human speed and every read is a network round-trip
+ *  (and a `git remote` to name the repo), so this is deliberately slow — slower
+ *  still behind another app, and not at all while the window is hidden. The
+ *  event below is what makes it feel live. */
 const REFRESH_MS = 20_000;
 
 /** Statuses that mean the work has not finished. Kept in step with the Rust
@@ -47,6 +50,8 @@ type Entry = {
   subs: Set<() => void>;
   timer: ReturnType<typeof setTimeout> | null;
   reading: boolean;
+  /** When the last read started; the next falls due one period after it. */
+  readAt: number;
 };
 
 const entries = new Map<string, Entry>();
@@ -61,6 +66,7 @@ function ensure(repoRoot: string): Entry {
     subs: new Set(),
     timer: null,
     reading: false,
+    readAt: 0,
   };
   entries.set(repoRoot, entry);
   return entry;
@@ -73,6 +79,7 @@ function emit(entry: Entry) {
 async function read(entry: Entry) {
   if (entry.reading) return;
   entry.reading = true;
+  entry.readAt = Date.now();
   try {
     const jobs =
       entry.repoRoot === EVERY_REPO
@@ -100,10 +107,36 @@ function schedule(entry: Entry) {
   // to see no timer and start a second chain beside it, and nothing ever
   // folded them back — each repo ended up polled twice or more.
   if (entry.subs.size === 0 || entry.timer) return;
-  entry.timer = setTimeout(() => {
-    entry.timer = null;
-    void read(entry).then(() => schedule(entry));
-  }, REFRESH_MS);
+  wireActivity();
+  const every = periodFor(windowActivity.now(), REFRESH_MS);
+  // Hidden: no chain at all until the window is shown again.
+  if (every === null) return;
+  entry.timer = setTimeout(
+    () => {
+      entry.timer = null;
+      void read(entry).then(() => schedule(entry));
+    },
+    Math.max(0, entry.readAt + every - Date.now()),
+  );
+}
+
+let activityWired = false;
+
+/** Re-time every chain when the window's activity changes: coming back runs a
+ *  read that fell due meanwhile at once, and one that is not due yet when it is. */
+function wireActivity() {
+  if (activityWired) return;
+  activityWired = true;
+  windowActivity.subscribe(() => {
+    for (const entry of entries.values()) {
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      // A read in flight reschedules when it lands, and finds this timer.
+      schedule(entry);
+    }
+  });
 }
 
 /** Force a re-read now, for every subscriber of this repo. Called when we know

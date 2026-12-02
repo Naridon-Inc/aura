@@ -71,5 +71,6 @@ pub fn show_main(app: &AppHandle<Wry>) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        crate::watchdog::set_main_hidden(false);
     }
 }

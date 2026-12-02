@@ -94,18 +94,39 @@ impl ReverseGraph {
     /// each node's call dependencies, resolve the target def and append a
     /// reverse edge. Per-caller de-dup keeps the strongest confidence.
     pub fn build(nodes: &[AstNode]) -> Self {
+        let (defs_by_name, callers) = Self::index_edges(nodes);
         let mut nodes_by_id: HashMap<String, Vec<AstNode>> = HashMap::new();
-        let mut defs_by_name: HashMap<String, Vec<DefRef>> = HashMap::new();
-        // file_path -> imports declared anywhere in that file.
-        let mut imports_by_file: HashMap<String, Vec<ImportRef>> = HashMap::new();
-
-        // ---- Pass 1: index nodes, defs, and imports. -----------------------
         for node in nodes {
             nodes_by_id
                 .entry(node.node_id.clone())
                 .or_default()
                 .push(node.clone());
+        }
+        ReverseGraph { nodes_by_id, defs_by_name, callers }
+    }
 
+    /// [`Self::build`] for a node set the caller is done with: the nodes move
+    /// into the graph instead of being copied, so a large set is held once.
+    pub fn build_owned(nodes: Vec<AstNode>) -> Self {
+        let (defs_by_name, callers) = Self::index_edges(&nodes);
+        let mut nodes_by_id: HashMap<String, Vec<AstNode>> = HashMap::new();
+        for node in nodes {
+            nodes_by_id.entry(node.node_id.clone()).or_default().push(node);
+        }
+        ReverseGraph { nodes_by_id, defs_by_name, callers }
+    }
+
+    /// The two passes behind both builders: the def/import index, then the
+    /// resolved reverse edges. Node storage is left to the caller.
+    fn index_edges(
+        nodes: &[AstNode],
+    ) -> (HashMap<String, Vec<DefRef>>, HashMap<String, Vec<CallerEdge>>) {
+        let mut defs_by_name: HashMap<String, Vec<DefRef>> = HashMap::new();
+        // file_path -> imports declared anywhere in that file.
+        let mut imports_by_file: HashMap<String, Vec<ImportRef>> = HashMap::new();
+
+        // ---- Pass 1: index defs and imports. --------------------------------
+        for node in nodes {
             if is_definition(node) {
                 if let Some(ident) = node.identifier.as_deref() {
                     let ident = ident.trim();
@@ -168,7 +189,7 @@ impl ReverseGraph {
             }
         }
 
-        ReverseGraph { nodes_by_id, defs_by_name, callers }
+        (defs_by_name, callers)
     }
 
     /// Resolve a symbol name (optionally constrained to its defining file) to
@@ -298,7 +319,7 @@ fn resolve_edge(
 
 /// True if the node is something other code can *call* — i.e. a definition we
 /// want to index as a resolution target.
-fn is_definition(node: &AstNode) -> bool {
+pub(crate) fn is_definition(node: &AstNode) -> bool {
     if node.identifier.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return false;
     }
@@ -328,7 +349,7 @@ fn is_definition(node: &AstNode) -> bool {
 /// segment: `self.verify_token` -> `verify_token`, `auth::verify_token` ->
 /// `verify_token`, `obj.method` -> `method`. Trailing call syntax like `(...)`
 /// and generic args are dropped.
-fn bare_name(call: &str) -> String {
+pub(crate) fn bare_name(call: &str) -> String {
     let mut s = call.trim();
 
     // Drop everything from the first `(` (argument list) or `<` (turbofish/
@@ -389,6 +410,21 @@ fn qualified_module(call: &str) -> Option<String> {
     } else {
         Some(module.join("/"))
     }
+}
+
+/// The module an import statement imports from (`use crate::auth::{a, b};`
+/// → `crate/auth`, `from pkg.auth import a` → `pkg/auth`, `import { a } from
+/// "./auth"` → `auth`), whichever of its names is asked about. `None` when the
+/// text is not an import.
+pub(crate) fn import_module(import_text: &str) -> Option<String> {
+    parse_import(import_text).map(|imp| imp.module_path).filter(|m| !m.is_empty())
+}
+
+/// How strongly a module path names the file `file_path`: 0 for not at all.
+/// The same rule the graph uses to pick between same-named definitions, for
+/// a caller that has the import statement but not a graph.
+pub(crate) fn module_points_at(module_path: &str, file_path: &str) -> usize {
+    path_module_match(file_path, module_path)
 }
 
 /// Parse a dependency `.name` that is an import *statement* (not a call) into
@@ -619,7 +655,7 @@ fn contains_subsequence(hay: &[String], needle: &[String]) -> bool {
 }
 
 /// Small skip list of language builtins / macros that are never user defs.
-fn is_builtin(name: &str) -> bool {
+pub(crate) fn is_builtin(name: &str) -> bool {
     matches!(
         name,
         "println"

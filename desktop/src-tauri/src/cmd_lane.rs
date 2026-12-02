@@ -241,6 +241,7 @@ pub async fn lane_spawn(
     // from wherever the user is, so its first commit threads cleanly back.
     let start = resolve_start_point(&repo_root, "HEAD")?;
     let worktree = create_managed_worktree(&repo_root, &branch, &start)?;
+    crate::warm_start::warm_detached(std::path::Path::new(&repo_root), std::path::Path::new(&worktree.path));
 
     // Default PTY geometry matches the agent surface's first-paint size;
     // the frontend re-fits via `agent_pty_resize` once the pane mounts.

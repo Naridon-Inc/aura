@@ -17,6 +17,12 @@
 //!
 //! [copy]
 //! files = [".env", ".env.local", ".env*"]   # copied into each fresh worktree
+//!
+//! [checks]
+//! structural = true        # after each agent edit, name the callers it broke
+//! tests = false            # also run the tests that cover the edit, in the background
+//! timeout_secs = 120       # longest one background test run may take
+//! max_mb = 1536            # most memory one background test run may use
 //! ```
 //!
 //! The `[copy]` table closes the #1 "the warmed copy can't run because `.env` is
@@ -66,6 +72,42 @@ pub struct RepoSettings {
     /// `[github] host` — a GitHub Enterprise hostname; `gh` gets it as
     /// `GH_HOST` for this repo's calls. None means github.com.
     pub gh_host: Option<String>,
+    /// `[checks]` — what Aura checks after each edit an agent makes.
+    pub checks: ChecksSettings,
+}
+
+/// `[checks]` in `.aura/settings.toml`. Each key is only written when it
+/// differs from its default, so a repo that never touches it has no table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChecksSettings {
+    /// `structural` — compare each edited file's definitions before and
+    /// after, and tell the agent which callers no longer fit. On by default:
+    /// it reads code only and costs milliseconds.
+    pub structural: bool,
+    /// `tests` — run the tests that cover what an edit changed, in the
+    /// background, and hand the agent the result on its next tool call. Off
+    /// by default: it builds and runs code.
+    pub tests: bool,
+    /// `timeout_secs` — a background test run is stopped after this long.
+    pub timeout_secs: u64,
+    /// `max_mb` — a background test run is stopped past this much memory.
+    pub max_mb: u64,
+}
+
+impl ChecksSettings {
+    pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+    pub const DEFAULT_MAX_MB: u64 = 1536;
+}
+
+impl Default for ChecksSettings {
+    fn default() -> Self {
+        ChecksSettings {
+            structural: true,
+            tests: false,
+            timeout_secs: Self::DEFAULT_TIMEOUT_SECS,
+            max_mb: Self::DEFAULT_MAX_MB,
+        }
+    }
 }
 
 impl RepoSettings {
@@ -81,6 +123,7 @@ impl RepoSettings {
             && self.pr_instructions.is_none()
             && self.conflict_instructions.is_none()
             && self.gh_host.is_none()
+            && self.checks == ChecksSettings::default()
     }
 }
 
@@ -342,6 +385,21 @@ fn parse(text: &str) -> RepoSettings {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    if let Some(t) = doc.get("checks").and_then(|t| t.as_table()) {
+        let d = ChecksSettings::default();
+        let flag = |key: &str, default: bool| t.get(key).and_then(|v| v.as_bool()).unwrap_or(default);
+        // A zero or negative cap would stop every run at once; keep the default.
+        let cap = |key: &str, default: u64| {
+            t.get(key).and_then(|v| v.as_integer()).filter(|n| *n > 0).map(|n| n as u64).unwrap_or(default)
+        };
+        s.checks = ChecksSettings {
+            structural: flag("structural", d.structural),
+            tests: flag("tests", d.tests),
+            timeout_secs: cap("timeout_secs", d.timeout_secs),
+            max_mb: cap("max_mb", d.max_mb),
+        };
+    }
+
     s
 }
 
@@ -387,6 +445,26 @@ fn render(existing: &str, settings: &RepoSettings) -> Result<String, String> {
         clear_key(&mut doc, "copy", "include_binaries");
     }
 
+    // [checks] — each key only while it differs from its default.
+    let d = ChecksSettings::default();
+    let c = &settings.checks;
+    let flags = [("structural", c.structural, d.structural), ("tests", c.tests, d.tests)];
+    for (key, val, default) in flags {
+        if val == default {
+            clear_key(&mut doc, "checks", key);
+        } else {
+            ensure_table(&mut doc, "checks")[key] = toml_edit::value(val);
+        }
+    }
+    let caps = [("timeout_secs", c.timeout_secs, d.timeout_secs), ("max_mb", c.max_mb, d.max_mb)];
+    for (key, val, default) in caps {
+        if val == default {
+            clear_key(&mut doc, "checks", key);
+        } else {
+            ensure_table(&mut doc, "checks")[key] = toml_edit::value(val as i64);
+        }
+    }
+
     prune_empty_owned_tables(&mut doc);
     Ok(doc.to_string())
 }
@@ -417,11 +495,11 @@ fn clear_key(doc: &mut toml_edit::DocumentMut, table: &str, key: &str) {
     }
 }
 
-/// Drop any of OUR tables (`worktree`/`git`/`copy`/`instructions`/`github`)
+/// Drop any of OUR tables (`worktree`/`git`/`copy`/`instructions`/`github`/`checks`)
 /// that we emptied out, so clearing the last key doesn't leave a dangling
 /// `[copy]` header behind. Tables we don't own are never touched, even if empty.
 fn prune_empty_owned_tables(doc: &mut toml_edit::DocumentMut) {
-    for table in ["worktree", "git", "copy", "instructions", "github"] {
+    for table in ["worktree", "git", "copy", "instructions", "github", "checks"] {
         let empty = doc
             .get(table)
             .and_then(|t| t.as_table())
@@ -733,6 +811,43 @@ setup = "OLD"
         let cleared = render(&out, &RepoSettings { copy_files: vec![".env".into()], ..Default::default() }).unwrap();
         assert!(!cleared.contains("[instructions]") && !cleared.contains("[github]"));
         assert!(!cleared.contains("include_binaries"));
+    }
+
+    // ── [checks] ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn checks_default_to_structural_on_tests_off() {
+        let s = parse("");
+        assert!(s.checks.structural && !s.checks.tests);
+        assert_eq!((s.checks.timeout_secs, s.checks.max_mb), (120, 1536));
+        assert!(s.is_empty());
+        // Defaults never reach the file.
+        assert_eq!(render("", &s).unwrap().trim(), "");
+    }
+
+    #[test]
+    fn checks_round_trip_and_only_write_what_differs() {
+        let mut s = RepoSettings::default();
+        s.checks.tests = true;
+        s.checks.timeout_secs = 45;
+        let out = render("# mine\n[editor]\nfont = 12\n", &s).unwrap();
+        assert!(out.contains("[checks]") && out.contains("tests = true") && out.contains("timeout_secs = 45"), "{out}");
+        assert!(!out.contains("structural") && !out.contains("max_mb"), "{out}");
+        assert!(out.contains("# mine") && out.contains("font = 12"));
+        assert_eq!(parse(&out), s);
+        assert!(!s.is_empty());
+
+        // Back to defaults: the table goes away, the rest stays.
+        let back = render(&out, &RepoSettings::default()).unwrap();
+        assert!(!back.contains("[checks]") && back.contains("[editor]"), "{back}");
+    }
+
+    #[test]
+    fn checks_ignore_nonsense_caps() {
+        let s = parse("[checks]\nstructural = false\ntimeout_secs = 0\nmax_mb = -5\ntests = \"yes\"\n");
+        assert!(!s.checks.structural);
+        assert!(!s.checks.tests, "a string is not a switch");
+        assert_eq!((s.checks.timeout_secs, s.checks.max_mb), (120, 1536));
     }
 
     // ── glob_match unit ─────────────────────────────────────────────────────

@@ -202,6 +202,8 @@ fn bridge_request(
         "channel": channel,
         "tool_name": tool_name,
         "input": tool_input,
+        // Claude starts this helper in the folder it is working in.
+        "cwd": env::current_dir().ok().map(|dir| dir.to_string_lossy().into_owned()),
     });
     let mut payload = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
     payload.push(b'\n');

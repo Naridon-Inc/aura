@@ -174,9 +174,11 @@ pub fn focus_from_repo(as_actor: Option<&str>) -> Focus {
 /// As [`focus_from_repo`], but `with_dep_edges` also builds the forward call
 /// edges that power the [`Severity::Possible`] ripple tier.
 ///
-/// Building those edges is **expensive**: [`dep_edges_for_focus`] deserializes
-/// every checkpoint note in the repository just to reach the newest one. On a
-/// long-lived repo that is gigabytes of JSON per call. It used to run
+/// Building those edges used to be **expensive**: [`dep_edges_for_focus`]
+/// deserialized every checkpoint note in the repository just to reach the
+/// newest one — gigabytes of JSON per call on a long-lived repo. It now streams
+/// the newest note alone, under the per-note read limit, but it still runs a
+/// full pass over that note, so it stays opt-in. It used to run
 /// unconditionally, including on the default paths that then *discard* every
 /// Possible collision — so the ambient feed paid multi-GB, multi-minute cost for
 /// a tier it never showed. Behind the desktop's 6-second radar poll that meant
@@ -231,52 +233,108 @@ fn bare(name: &str) -> String {
     n.trim().to_string()
 }
 
+/// A node, as far as the radar's call edges need it. Everything else in the
+/// node — body hashes, signatures, doc comments — is never built.
+#[derive(serde::Deserialize)]
+struct EdgeNode {
+    #[serde(default)]
+    identifier: Option<String>,
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    dependencies: Vec<EdgeDep>,
+}
+
+#[derive(serde::Deserialize)]
+struct EdgeDep {
+    name: String,
+}
+
+impl crate::savepoint::read::NodePath for EdgeNode {
+    fn node_path(&self) -> Option<&str> {
+        self.file_path.as_deref()
+    }
+}
+
 /// Build forward call edges out of my focus by reading the latest checkpoint's
 /// AST nodes. For every node that is *part of my focus* (its identifier is one of
 /// my focus symbols, or it lives in one of my dirty files), record an edge from
 /// each symbol it calls back to that focus symbol. Best-effort: if there is no
 /// checkpoint yet, the callgraph deepening is simply silent.
 fn dep_edges_for_focus(files: &[String], symbols: &[String]) -> Vec<DepEdge> {
+    use crate::checkpoint::CheckpointStore;
+    use crate::checkpoint_walk::{walk_recent, Oversized, ReadBudget, Visit};
+
     let Ok(repo) = Repository::discover(".") else {
         return Vec::new();
     };
-    let checkpoint = crate::checkpoint::CheckpointStore::latest_checkpoint(&repo).unwrap_or_default();
-    let Some(latest) = checkpoint.as_ref() else {
-        return Vec::new();
+    // The radar polls this. The newest checkpoint is streamed node by node,
+    // keeping only the edges; one over the read limit is skipped (silent, like
+    // a missing one) rather than inflated on every poll, and an older one never
+    // stands in for it. A save point too large to read whole is still read for
+    // the files I am in, which is where most of my focus symbols live.
+    let budget = ReadBudget {
+        max_checkpoints: 1,
+        max_note_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+        max_total_bytes: CheckpointStore::GRAPH_NOTE_MAX_BYTES,
+        deadline: None,
+        oversized: Oversized::Stop,
     };
-
     let mut edges: Vec<DepEdge> = Vec::new();
-    for node in &latest.ast_nodes {
-        let Some(ident) = node.identifier.as_deref() else { continue };
-        if ident.is_empty() {
+    walk_recent(&repo, CheckpointStore::NOTES_REF, &budget, |note| {
+        let mut found: Vec<DepEdge> = Vec::new();
+        let mut sink = |node: EdgeNode| {
+            add_focus_edges(&node, files, symbols, &mut found);
+            crate::checkpoint_stream::NodeFlow::More
+        };
+        let whole = note.point.is_legacy() || note.point.full_bytes() <= budget.max_total_bytes;
+        let read = if whole {
+            note.nodes::<EdgeNode>(&mut sink)
+        } else {
+            note.nodes_where::<EdgeNode>(&|f| files.iter().any(|mine| path_overlap(mine, f)), &mut sink)
+        };
+        match read {
+            Ok(_) => {
+                edges = found;
+                Visit::Enough
+            }
+            // Half a note's edges are not the newest checkpoint's edges.
+            Err(_) => Visit::Unreadable,
+        }
+    });
+    edges
+}
+
+/// The edges one node adds, if it is part of my focus.
+fn add_focus_edges(node: &EdgeNode, files: &[String], symbols: &[String], edges: &mut Vec<DepEdge>) {
+    let Some(ident) = node.identifier.as_deref() else { return };
+    if ident.is_empty() {
+        return;
+    }
+    // Is this node mine? Either I named the symbol, or it's in a file I'm in.
+    let mine_by_symbol = symbols.iter().any(|s| s.eq_ignore_ascii_case(ident));
+    let mine_by_file = node
+        .file_path
+        .as_deref()
+        .map(|f| files.iter().any(|mine| path_overlap(mine, f)))
+        .unwrap_or(false);
+    if !mine_by_symbol && !mine_by_file {
+        return;
+    }
+    for dep in &node.dependencies {
+        let callee = bare(&dep.name);
+        // A symbol calling itself, or an empty/own-name edge, isn't a useful
+        // ripple signal.
+        if callee.is_empty() || callee.eq_ignore_ascii_case(ident) {
             continue;
         }
-        // Is this node mine? Either I named the symbol, or it's in a file I'm in.
-        let mine_by_symbol = symbols.iter().any(|s| s.eq_ignore_ascii_case(ident));
-        let mine_by_file = node
-            .file_path
-            .as_deref()
-            .map(|f| files.iter().any(|mine| path_overlap(mine, f)))
-            .unwrap_or(false);
-        if !mine_by_symbol && !mine_by_file {
-            continue;
-        }
-        for dep in &node.dependencies {
-            let callee = bare(&dep.name);
-            // A symbol calling itself, or an empty/own-name edge, isn't a useful
-            // ripple signal.
-            if callee.is_empty() || callee.eq_ignore_ascii_case(ident) {
-                continue;
-            }
-            if !edges
-                .iter()
-                .any(|e| e.callee.eq_ignore_ascii_case(&callee) && e.mine.eq_ignore_ascii_case(ident))
-            {
-                edges.push(DepEdge { callee, mine: ident.to_string() });
-            }
+        if !edges
+            .iter()
+            .any(|e| e.callee.eq_ignore_ascii_case(&callee) && e.mine.eq_ignore_ascii_case(ident))
+        {
+            edges.push(DepEdge { callee, mine: ident.to_string() });
         }
     }
-    edges
 }
 
 fn push_unique(v: &mut Vec<String>, s: String) {
@@ -481,6 +539,34 @@ fn classify(focus: &Focus, ev: &AwarenessEvent, my_branch: &str, age: u64) -> Op
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn focus_edges_streamed_from_a_note_match_the_parsed_nodes() {
+        let note = br#"{"id":"c","agent_id":"a","intent":"i","timestamp":1,"ast_nodes":[
+            {"node_id":"1","kind":"function_item","identifier":"retry","content_hash":"h1","children":[],
+             "dependencies":[{"name":"backoff::delay","uri":null},{"name":"retry"},{"name":"log.warn(x)"},{"name":"backoff::delay"}],
+             "file_path":"src/net.rs"},
+            {"node_id":"2","kind":"function_item","identifier":"elsewhere","content_hash":"h2","children":[],
+             "dependencies":[{"name":"x"}],"file_path":"src/other.rs"},
+            {"node_id":"3","kind":"function_item","identifier":"Named","content_hash":"h3","children":[],
+             "dependencies":[{"name":"helper"}],"file_path":"src/far.rs"}
+        ]}"#;
+        let mut edges = Vec::new();
+        crate::checkpoint_stream::nodes_from_slice::<EdgeNode>(note, |n| {
+            add_focus_edges(&n, &["src/net.rs".to_string()], &["named".to_string()], &mut edges);
+            crate::checkpoint_stream::NodeFlow::More
+        })
+        .unwrap();
+        let got: Vec<(String, String)> = edges.into_iter().map(|e| (e.callee, e.mine)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("delay".to_string(), "retry".to_string()),
+                ("warn".to_string(), "retry".to_string()),
+                ("helper".to_string(), "Named".to_string()),
+            ]
+        );
+    }
     use super::*;
 
     fn ev(actor: &str, kind: AwarenessKind, file: Option<&str>, symbol: Option<&str>, ts: u64) -> AwarenessEvent {

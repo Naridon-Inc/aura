@@ -16,6 +16,8 @@
 import { useEffect, useState } from "react";
 import { GitBranch, RefreshCw } from "lucide-react";
 
+import { periodFor, useAppActivity } from "../../lib/appActivity";
+import { sameFlat } from "../../lib/pollUnchanged";
 import { fetchAheadBehind, invalidateGitState } from "../../lib/gitStateCache";
 // Through the place seam: a workspace standing in a machine publishes and
 // pulls the box's checkout, not the laptop's copy (AURA-1306).
@@ -79,8 +81,15 @@ function SyncControl({ repoRoot }: { repoRoot: string }) {
   // "this branch only lives on your machine" — which, when pressed, ran
   // `git push --set-upstream` on a branch that very likely already had one.
   const [read, setRead] = useState<BranchRead>({ status: "loading" });
+  // Ahead/behind is a git call: slower behind another app, none while hidden.
+  const every = periodFor(useAppActivity(), 15000);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Every tick builds a new answer; keep the one on screen while it says the
+  // same thing, or the header re-renders every 15s for nothing.
+  const settle = (next: BranchRead) =>
+    setRead((prev) => (sameFlat(prev, next) ? prev : next));
 
   async function refresh() {
     try {
@@ -89,14 +98,14 @@ function SyncControl({ repoRoot }: { repoRoot: string }) {
       // This header polls every 15s and never unmounts, so it is the one that
       // runs whether or not anybody is looking at it.
       const ab = await fetchAheadBehind(repoRoot);
-      setRead({
+      settle({
         status: "ready",
         ahead: ab.ahead,
         behind: ab.behind,
         hasUpstream: ab.has_upstream,
       });
     } catch (e) {
-      setRead({
+      settle({
         status: "error",
         message: String(e).replace(/^Error:\s*/i, "").split("\n")[0],
       });
@@ -104,11 +113,12 @@ function SyncControl({ repoRoot }: { repoRoot: string }) {
   }
 
   useEffect(() => {
+    if (every === null) return;
     void refresh();
-    const id = window.setInterval(refresh, 15000);
+    const id = window.setInterval(refresh, every);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [repoRoot]);
+  }, [repoRoot, every]);
 
   // The single right action for the current state, in plain words. Pure and
   // tested — see `syncAction`.

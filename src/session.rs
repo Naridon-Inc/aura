@@ -1450,20 +1450,19 @@ impl SessionManager {
 
         // 3. Fallback: check checkpoint intent from git notes
         // Find the checkpoint for this commit and show its intent
-        let notes_ref = "refs/notes/aura";
-        if let Ok(note) = repo.find_note(Some(notes_ref), final_id) {
-            let note_text = note.message().unwrap_or("").to_string();
-            if let Ok(checkpoint) = serde_json::from_str::<serde_json::Value>(&note_text) {
-                let agent = checkpoint["agent_id"].as_str().unwrap_or("unknown").to_string();
-                let intent = checkpoint["intent"].as_str().unwrap_or("").to_string();
+        // Only the note's header is read: a note can hold a whole repo's graph.
+        {
+            if let Some(checkpoint) = crate::checkpoint::CheckpointStore::header_on(&repo, final_id) {
+                let agent = if checkpoint.agent_id.is_empty() { "unknown".to_string() } else { checkpoint.agent_id.clone() };
+                let intent = checkpoint.intent.clone();
 
                 // Create a synthetic session + transcript from the checkpoint
                 let session = AgentSession {
                     session_id: format!("commit-{}", short_commit),
                     agent_id: agent.clone(),
                     phase: SessionPhase::Ended,
-                    started_at: checkpoint["timestamp"].as_u64().unwrap_or(0),
-                    last_activity: checkpoint["timestamp"].as_u64().unwrap_or(0),
+                    started_at: checkpoint.timestamp,
+                    last_activity: checkpoint.timestamp,
                     files_touched: vec![file_path.to_string()],
                     checkpoint_count: 1,
                     base_commit: Some(short_commit.to_string()),
@@ -1486,7 +1485,7 @@ impl SessionManager {
                 let transcript = vec![TranscriptEntry {
                     role: "intent".to_string(),
                     content: intent,
-                    timestamp: checkpoint["timestamp"].as_u64().unwrap_or(0),
+                    timestamp: checkpoint.timestamp,
                     session_id: session.session_id.clone(),
                 }];
 

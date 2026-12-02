@@ -166,6 +166,10 @@ pub struct SessionInfo {
     pub label: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// The child's pid, so the shell can find the processes a session runs
+    /// (the Mac governor). Absent from an older daemon.
+    #[serde(default)]
+    pub pid: Option<u32>,
 }
 
 /// Events pushed from daemon → shell on a Subscribe connection.

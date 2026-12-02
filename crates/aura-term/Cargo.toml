@@ -13,6 +13,7 @@ aura-blockstore    = { path = "../aura-blockstore" }
 aura-attestation   = { path = "../aura-attestation" }
 aura-daemon        = { path = "../aura-daemon" }
 aura-daemon-client = { path = "../aura-daemon-client" }
+aura-env           = { path = "../aura-env" }
 alacritty_terminal = "0.26"
 iced             = { version = "0.14", features = ["tokio", "advanced", "canvas", "svg", "highlighter"] }
 tokio            = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "process"] }

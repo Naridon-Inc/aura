@@ -35,16 +35,17 @@ import { readSrc, stripComments } from "./support/code";
  *  [])` is perfectly fine elsewhere; what matters is the handful of calls
  *  whose results are published straight into a chip.
  *
- *  The delay is matched as a number rather than pinned to one: how often the
- *  footer polls is a tuning decision that belongs to whoever is watching the
- *  main thread's load, and this file has an opinion about what the poll
- *  *does*, not how often it does it. Pinning the literal meant a cadence
- *  change turned two unrelated assertions red. */
+ *  The delay is matched as any number or name rather than pinned to one: how
+ *  often the footer polls is a tuning decision that belongs to whoever is
+ *  watching the main thread's load (it is `footerEvery` now, slower behind
+ *  another app), and this file has an opinion about what the poll *does*, not
+ *  how often it does it. Pinning a literal meant a cadence change turned two
+ *  unrelated assertions red — and then it did. */
 async function tickBody(): Promise<string> {
   const src = stripComments(await readSrc("App.tsx"));
   const i = src.indexOf("async function tick()");
   expect(i).toBeGreaterThan(-1);
-  const scheduled = /window\.setInterval\(tick,\s*[\d_]+\)/.exec(src.slice(i));
+  const scheduled = /window\.setInterval\(tick,\s*[\w]+\)/.exec(src.slice(i));
   expect(scheduled, "the poll must still be scheduled on an interval").not.toBeNull();
   return src.slice(i, i + scheduled!.index);
 }
@@ -70,11 +71,10 @@ describe("a badge count is a number somebody read", () => {
     // Each of these publishes into a chip; each must be behind a check that
     // the read came back.
     for (const [guard, setter] of [
-      ["if (stats)", "setDiffStats(stats)"],
+      ["if (stats)", "setDiffStats("],
       ["if (impacts)", "setImpactsCount(impacts.length)"],
       ["if (conflicts)", "setConflictsCount(conflicts.length)"],
       ["if (astConflicts)", "setAstConflictsOpen("],
-      ["if (intentCount !== null)", "setIntentsToday(intentCount)"],
       ["if (auditCount !== null)", "setAuditUnacked(auditCount)"],
     ] as const) {
       expect(body).toContain(guard);

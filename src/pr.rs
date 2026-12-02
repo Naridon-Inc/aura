@@ -1,7 +1,6 @@
 use colored::Colorize;
 use git2::{Repository, DiffOptions};
 use crate::parser::SemanticParser;
-use crate::checkpoint::CheckpointStore;
 use std::fs;
 use std::path::PathBuf;
 use std::collections::{HashSet, HashMap};
@@ -15,6 +14,8 @@ use serde::{Deserialize, Serialize};
 // duplicating it.
 #[path = "pr_humanize.rs"]
 pub(crate) mod pr_humanize;
+#[path = "pr_graph.rs"]
+mod graph;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct InvariantRules {
@@ -423,10 +424,34 @@ impl PrReviewEngine {
         // 3. Wave 3: Intent Verification
         let mut unverified_nodes = Vec::new();
         let mut unverified_by_kind: HashMap<String, usize> = HashMap::new();
-        let latest_checkpoint = CheckpointStore::latest_checkpoint(&repo).ok().flatten();
-        
-        if let Some(latest) = latest_checkpoint.as_ref() {
-            let active_intent = latest.intent.to_lowercase();
+        let mut modified_names = Vec::new();
+        for (_, node) in &modified_nodes {
+            if let Some(ref ident) = node.identifier {
+                modified_names.push(ident.clone());
+            }
+        }
+        // The rules are read before the graph so a review with no layer rule
+        // does not keep every symbol's calls in memory.
+        let rules: Option<InvariantRules> = fs::read_to_string("production.aura.json")
+            .ok()
+            .and_then(|json| serde_json::from_str::<InvariantRules>(&json).ok());
+        let follow_calls = rules.as_ref().is_some_and(|r| !r.layer_rules.is_empty());
+        // Names and calls only, file by file, within a size limit: a save
+        // point of a whole monorepo is hundreds of megabytes of nodes, and
+        // the review needs none of their bodies.
+        let latest_graph = match graph::read(&repo, &modified_names, follow_calls) {
+            Ok(found) => found,
+            Err(why) => {
+                eprintln!("note: {why}");
+                None
+            }
+        };
+        if let Some(why) = latest_graph.as_ref().and_then(|g| g.shortfall.as_deref()) {
+            eprintln!("note: {why}");
+        }
+
+        if let Some(latest) = latest_graph.as_ref() {
+            let active_intent = latest.header.intent.to_lowercase();
             for (_, node) in &modified_nodes {
                 if let Some(ref ident) = node.identifier {
                     let pattern = format!(r"\b{}\b", regex::escape(&ident.to_lowercase()));
@@ -440,89 +465,69 @@ impl PrReviewEngine {
             }
         }
 
-        // 4. Wave 4: Blast Radius Analysis
-        let mut tainted_nodes = HashSet::new();
-        let mut modified_names = Vec::new();
-        for (_, node) in &modified_nodes {
-            if let Some(ref ident) = node.identifier {
-                modified_names.push(ident.clone());
-            }
-        }
-
-        if let Some(latest) = latest_checkpoint.as_ref() {
-            for past_node in &latest.ast_nodes {
-                for dep in &past_node.dependencies {
-                    if modified_names.contains(&dep.name) {
-                        if let Some(ref past_ident) = past_node.identifier {
-                            if !modified_names.contains(past_ident) {
-                                tainted_nodes.insert(past_ident.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // 4. Wave 4: Blast Radius Analysis — the symbols, not themselves
+        // changed, that call a changed one.
+        let tainted_nodes: HashSet<String> = latest_graph
+            .as_ref()
+            .map(|g| g.tainted.clone())
+            .unwrap_or_default();
 
         // 5. Wave 5: Invariant Engine
         let mut invariant_violations = Vec::new();
-        if let Ok(rules_json) = fs::read_to_string("production.aura.json") {
-            if let Ok(rules) = serde_json::from_str::<InvariantRules>(&rules_json) {
-                for (path, node) in &modified_nodes {
-                    let ident = node.identifier.clone().unwrap_or_else(|| "anonymous".to_string());
-                    // Exact location of this changed symbol on the NEW side
-                    // (nodes are parsed from head source). Appended as a
-                    // `(path:line)` token so the review layer can lift it into
-                    // a real inline-comment anchor — see review::findings.
-                    let loc = match node.start_line {
-                        Some(l) => format!(" ({path}:{l})"),
-                        None => format!(" ({path})"),
-                    };
+        if let Some(rules) = rules.as_ref() {
+            for (path, node) in &modified_nodes {
+                let ident = node.identifier.clone().unwrap_or_else(|| "anonymous".to_string());
+                // Exact location of this changed symbol on the NEW side
+                // (nodes are parsed from head source). Appended as a
+                // `(path:line)` token so the review layer can lift it into
+                // a real inline-comment anchor — see review::findings.
+                let loc = match node.start_line {
+                    Some(l) => format!(" ({path}:{l})"),
+                    None => format!(" ({path})"),
+                };
 
-                    for dep in &node.dependencies {
-                        if rules.forbidden_calls.contains(&dep.name) {
-                            invariant_violations.push(format!("Forbidden Call: Node '{}' calls '{}'{}", ident, dep.name, loc));
-                        }
-                    }
-
-                    for rule in &rules.layer_rules {
-                        if path.contains(&rule.from) {
-                            let mut visited = HashSet::new();
-                            let mut queue = Vec::new();
-                            for dep in &node.dependencies { queue.push((dep.clone(), 1)); }
-
-                            while let Some((current_dep, hop)) = queue.pop() {
-                                if hop > 3 || visited.contains(&current_dep.name) { continue; }
-                                visited.insert(current_dep.name.clone());
-
-                                let is_violation = current_dep.name.to_lowercase().contains(&rule.cannot_call.to_lowercase()) || 
-                                                 current_dep.uri.as_ref().map(|u| u.contains(&rule.cannot_call)).unwrap_or(false);
-                                
-                                if is_violation {
-                                    invariant_violations.push(format!(
-                                        "Layer Violation: '{}' layer node '{}' eventually calls '{}' ({} hops){}",
-                                        rule.from, ident, rule.cannot_call, hop, loc
-                                    ));
-                                    break;
-                                }
-
-                                if let Some(latest) = latest_checkpoint.as_ref() {
-                                    if let Some(graph_node) = latest.ast_nodes.iter().find(|n| n.identifier.as_ref() == Some(&current_dep.name)) {
-                                        for next_dep in &graph_node.dependencies { queue.push((next_dep.clone(), hop + 1)); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if rules.protected_nodes.contains(&ident) {
-                        invariant_violations.push(format!("Protected Node Modified: '{}' is a sensitive logic block.{}", ident, loc));
+                for dep in &node.dependencies {
+                    if rules.forbidden_calls.contains(&dep.name) {
+                        invariant_violations.push(format!("Forbidden Call: Node '{}' calls '{}'{}", ident, dep.name, loc));
                     }
                 }
 
-                for ident in &deleted_node_names {
-                    if rules.protected_nodes.contains(ident) {
-                        invariant_violations.push(format!("Protected Node Deleted: '{}' has been removed!", ident));
+                for rule in &rules.layer_rules {
+                    if path.contains(&rule.from) {
+                        let mut visited = HashSet::new();
+                        let mut queue = Vec::new();
+                        for dep in &node.dependencies { queue.push((dep.clone(), 1)); }
+
+                        while let Some((current_dep, hop)) = queue.pop() {
+                            if hop > 3 || visited.contains(&current_dep.name) { continue; }
+                            visited.insert(current_dep.name.clone());
+
+                            let is_violation = current_dep.name.to_lowercase().contains(&rule.cannot_call.to_lowercase()) || 
+                                             current_dep.uri.as_ref().map(|u| u.contains(&rule.cannot_call)).unwrap_or(false);
+                            
+                            if is_violation {
+                                invariant_violations.push(format!(
+                                    "Layer Violation: '{}' layer node '{}' eventually calls '{}' ({} hops){}",
+                                    rule.from, ident, rule.cannot_call, hop, loc
+                                ));
+                                break;
+                            }
+
+                            if let Some(calls) = latest_graph.as_ref().and_then(|g| g.calls.get(&current_dep.name)) {
+                                for next_dep in calls { queue.push((next_dep.clone(), hop + 1)); }
+                            }
+                        }
                     }
+                }
+
+                if rules.protected_nodes.contains(&ident) {
+                    invariant_violations.push(format!("Protected Node Modified: '{}' is a sensitive logic block.{}", ident, loc));
+                }
+            }
+
+            for ident in &deleted_node_names {
+                if rules.protected_nodes.contains(ident) {
+                    invariant_violations.push(format!("Protected Node Deleted: '{}' has been removed!", ident));
                 }
             }
         }
@@ -604,9 +609,9 @@ impl PrReviewEngine {
             base_commit.id(),
             head.id(),
         ));
-        let cp_fallback = latest_checkpoint
+        let cp_fallback = latest_graph
             .as_ref()
-            .map(|c| (c.intent.as_str(), c.timestamp, c.agent_id.as_str()));
+            .map(|g| (g.header.intent.as_str(), g.header.timestamp, g.header.agent_id.as_str()));
         let change_intents =
             pr_humanize::build_change_intents(&total_changes, &modified_nodes, &intent_log, cp_fallback);
         let file_count = total_changes

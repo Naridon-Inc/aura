@@ -71,6 +71,26 @@ pub async fn agent_discover() -> Vec<AgentInfo> {
     .await
 }
 
+/// The agents that can run here, as `(id, label, binary)`, without starting
+/// any of them.
+///
+/// For callers that only need to know what is installed. [`agent_discover`]
+/// asks each CLI for its version, which is too much for anything on a timer:
+/// AuraWatch's status is read every 30 seconds.
+pub(crate) async fn installed_agents() -> Vec<(String, String, String)> {
+    off_runtime(|| {
+        let reg = registry();
+        reg.iter().filter_map(|p| installed(p.as_ref())).collect()
+    })
+    .await
+}
+
+fn installed(p: &dyn aura_agents::AgentProvider) -> Option<(String, String, String)> {
+    let bin = which(p.bin_name())?;
+    p.is_available()
+        .then(|| (p.id().to_string(), p.label().to_string(), bin))
+}
+
 /// Richer descriptor list — used by the Manager UI's reassign menu and
 /// the provider settings panel. Mirrors `aura_agents::AgentDescriptor`
 /// 1:1 so React can deserialise without a custom shape.
@@ -253,5 +273,51 @@ fn monogram_for(id: &str) -> String {
             .next()
             .map(|c| c.to_ascii_uppercase().to_string())
             .unwrap_or_else(|| "?".into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod installed_tests {
+    use aura_agents::{AgentProvider, Capabilities, Invocation, InvokeRequest};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts how often it is asked for its version.
+    #[derive(Default)]
+    struct VersionSpy {
+        asked: AtomicUsize,
+    }
+
+    impl AgentProvider for VersionSpy {
+        fn id(&self) -> &str {
+            "installed-test"
+        }
+        fn label(&self) -> &str {
+            "Installed test"
+        }
+        fn bin_name(&self) -> &str {
+            "sh"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn version(&self) -> Option<String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Some("1.0.0".into())
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn build_invocation(&self, _req: &InvokeRequest) -> Result<Invocation, String> {
+            Err("test provider".into())
+        }
+    }
+
+    #[test]
+    fn finding_an_installed_agent_does_not_ask_its_version() {
+        let spy = VersionSpy::default();
+        let found = super::installed(&spy).expect("sh is on PATH");
+        assert_eq!(spy.asked.load(Ordering::SeqCst), 0, "asked for a version");
+        assert_eq!(found.0, "installed-test");
+        assert!(found.2.ends_with("/sh"));
     }
 }

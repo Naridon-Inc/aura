@@ -68,10 +68,11 @@ export function useCommitMeanings(
 
   useEffect(() => {
     let alive = true;
+    const leave = new AbortController();
     setReady(false);
     setMeanings([]);
     Promise.all([
-      fetchChangeNoteReport(repoRoot, sha),
+      fetchChangeNoteReport(repoRoot, sha, leave.signal),
       loadAtlasIndex(repoRoot),
     ])
       .then(([report, index]) => {
@@ -84,6 +85,7 @@ export function useCommitMeanings(
       });
     return () => {
       alive = false;
+      leave.abort();
     };
   }, [repoRoot, sha]);
 

@@ -5,8 +5,9 @@
 // independently of the change. It often isn't:
 //
 //   • When an agent edits files without calling `log-intent`, the mutation
-//     guard fills the reason in for it. Best source first: the session's
-//     opening prompt (`session_prompt`), else a line Aura's own model wrote
+//     guard writes a row for it. Best source first: a note that a message
+//     came before the edit (`session_prompt`; older rows copied that message,
+//     new ones never do: the log is committed), else a line Aura's own model wrote
 //     *by reading the diff* (`brain_inferred`), else a placeholder naming
 //     the file count (`guard_auto_stub`). Which one it used is stamped on
 //     the row as `changeset.source`.

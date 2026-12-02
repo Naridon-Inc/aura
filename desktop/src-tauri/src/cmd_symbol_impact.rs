@@ -36,11 +36,13 @@ pub async fn aura_symbol_impact(
             return Err("file is required".to_string());
         }
 
-        let out = Command::new(crate::agent_event_listener::resolve_aura_bin())
-            .args(["impact", &symbol, &file, "--json"])
-            .current_dir(&cwd)
-            .output()
-            .map_err(|e| format!("failed to spawn aura impact: {}", e))?;
+        let mut cmd = Command::new(crate::agent_event_listener::resolve_aura_bin());
+        cmd.args(["impact", &symbol, &file, "--json"]).current_dir(&cwd);
+        // One impact view open at a time: asking about another symbol
+        // replaces the walk for the last one.
+        let job = format!("impact:{repo_root}");
+        let out = crate::helper_budget::output(cmd, crate::helper_budget::Budget::heavy("Impact", job, &cwd))
+            .map_err(|e| e.to_string())?;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);

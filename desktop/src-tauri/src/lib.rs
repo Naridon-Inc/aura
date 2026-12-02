@@ -23,6 +23,7 @@ mod aurawatch_inference;
 mod aws_sigv4;
 mod blocking;
 mod child_reaper;
+mod helper_budget;
 mod cli_bridge;
 mod fs_atomic;
 mod text;
@@ -124,6 +125,7 @@ mod cmd_modes;
 mod cmd_op;
 mod cmd_orchestrator;
 mod cmd_permission;
+mod permission_bridge;
 /// Aura's answer when a hosted agent asks to write a file or run a tool.
 mod host_policy;
 mod cmd_clipboard;
@@ -225,6 +227,9 @@ mod pty_emit;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod renderer_recovery;
 mod watchdog;
+/// Keeps the Mac responsive while agents run: slows background agents Aura
+/// started when the Mac is strained.
+mod mac_governor;
 mod watchdog_sample;
 pub mod pty_daemon;
 mod pty_io;
@@ -234,6 +239,7 @@ pub mod spawn_dir;
 #[cfg(test)]
 mod test_home;
 mod nested_repos;
+mod warm_start;
 mod worktree;
 mod worktree_bring;
 mod worktree_continue;
@@ -505,6 +511,8 @@ pub fn run() {
             // the old plugin path never registered, so there was no row and no
             // switch, which is why team messages arrived in silence.
             os_notify::init(app.handle());
+            // A copy made by any path can say when its build has arrived.
+            warm_start::install(app.handle());
             // Claim `aura://` and start collecting. Installed after the
             // window exists so a link that launched the app can bring it
             // forward, and before anything long-running so a cold-start URL
@@ -519,6 +527,7 @@ pub fn run() {
             // Force Quit as the only way out. See `watchdog.rs` for the AppKit
             // deadlock that motivates it.
             watchdog::install(app.handle());
+            mac_governor::install(app.handle());
             hud::seed_enabled(cmd_settings_prefs::load_app_settings().hud.enabled);
             hud::register_shortcut(app);
             // macOS window vibrancy: give the MAIN window a frosted
@@ -816,6 +825,7 @@ pub fn run() {
             worktree_recover::worktree_prune_ghosts,
             cmd_workspace_launch::workspace_launch,
             cmd_workspace_scripts::workspace_scripts_state,
+            warm_start::workspace_warm_state,
             cmd_workspace_scripts::workspace_script_log,
             cmd_workspace_scripts::workspace_script_run,
             cmd_workspace_scripts::workspace_script_stop,
@@ -928,6 +938,7 @@ pub fn run() {
             cmd_changes::aura_changes_list,
             cmd_change_note::aura_change_note,
             cmd_change_note::resolve_pr_range,
+            cmd_change_note::aura_change_note_cancel,
             cmd_symbol_impact::aura_symbol_impact,
             cmd_kg::aura_kg_build,
             cmd_kg::aura_kg_load,
@@ -1290,6 +1301,9 @@ pub fn run() {
             cmd_cloud_workspaces::cloud_routine_delete,
             cmd_cloud_workspaces::cloud_routine_run,
             cmd_cloud_runners::cloud_runners,
+            cmd_cloud_runners::cloud_runner_remove,
+            cmd_cloud_runners::cloud_runner_file,
+            cmd_cloud_runners::cloud_runner_rename,
             cmd_cloud_jobs::cloud_job_states,
             cmd_cloud_jobs::cloud_jobs_for_repo,
             cmd_cloud_jobs::cloud_jobs_list,
@@ -1320,6 +1334,9 @@ pub fn run() {
             cmd_zones::aura_zones_json,
             cmd_taste::aura_taste_rules,
             cmd_resources::resource_snapshot,
+            mac_governor::governor_set_focus,
+            mac_governor::governor_full_speed,
+            cmd_resources::helper_stop,
             cmd_watcher::watch_repo,
             cmd_watcher::unwatch_repo,
             agent_mutation_guard::agent_guard_start,
@@ -1703,7 +1720,11 @@ pub fn run() {
                     if !QUITTING.load(Ordering::SeqCst) {
                         api.prevent_close();
                         let _ = window.hide();
+                        watchdog::set_main_hidden(true);
                     }
+                }
+                if let tauri::WindowEvent::Focused(true) = event {
+                    watchdog::set_main_hidden(false);
                 }
             } else if window.label() == hud::HUD_LABEL {
                 // Persist wherever the user drags the HUD so it reopens there
@@ -1711,6 +1732,10 @@ pub fn run() {
                 if let tauri::WindowEvent::Moved(_) = event {
                     hud::on_hud_moved(window);
                 }
+            }
+            // A closed popout no longer shows its workspace.
+            if let tauri::WindowEvent::Destroyed = event {
+                mac_governor::forget_window(window.label());
             }
         })
         .build(tauri::generate_context!())
@@ -1744,6 +1769,9 @@ pub fn teardown(app: &AppHandle<Wry>) {
     // How long this launch lasted. Sent before the teardown below so a slow
     // kill_all can't eat the quit.
     telemetry::on_shutdown();
+    // Agents slowed for a strained Mac go back to full speed first: a
+    // daemon-hosted one outlives this process, and must not outlive it slowed.
+    mac_governor::restore_all();
     // Coding-agent CLIs must not outlive the shell.
     if let Some(reg) = app.try_state::<cmd_agent_pty::AgentPtyRegistry>() {
         reg.kill_all();

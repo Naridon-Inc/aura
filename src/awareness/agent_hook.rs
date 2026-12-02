@@ -35,8 +35,8 @@ const HOOK_COMMAND: &str = "aura validate-tool";
 
 /// Tools the hook fires on. The first four are what `auto_emit_editing`
 /// recognises (so the radar reflects in-flight edits); `Bash` brings in the
-/// destructive-op gate for shell commands. validate-tool returns "allow" for
-/// ordinary commands, so this adds the safety net without adding noise.
+/// destructive-op gate for shell commands. validate-tool says nothing about
+/// ordinary commands, so the person's own permission settings still decide.
 const HOOK_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|Bash";
 
 /// Substring that identifies *our* hook entry inside an arbitrary settings

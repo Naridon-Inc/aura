@@ -729,13 +729,18 @@ fn first_line(s: &str, max: usize) -> String {
 
 async fn exec_pr_review(repo_root: &str, base: Option<&str>) -> Result<ActionOutcome, String> {
     let base = base.map(|b| b.trim()).filter(|b| !b.is_empty()).unwrap_or("main");
-    let aura = crate::agent_event_listener::resolve_aura_bin();
-    let out = tokio::process::Command::new(&aura)
-        .args(["pr-review", "--base", base, "--json"])
-        .current_dir(repo_root)
-        .output()
-        .await
-        .map_err(|e| format!("run `aura pr-review`: {e}"))?;
+    let (root, base_owned) = (repo_root.to_string(), base.to_string());
+    let out = crate::blocking::run(move || {
+        let cwd = std::path::Path::new(&root);
+        let mut cmd = std::process::Command::new(crate::agent_event_listener::resolve_aura_bin());
+        cmd.args(["pr-review", "--base", &base_owned, "--json"]).current_dir(cwd);
+        // Shares the review card's job name: an automation and a person asking
+        // for the same review get one run, not two.
+        let job = format!("pr-review:{root}@{base_owned}");
+        crate::helper_budget::output(cmd, crate::helper_budget::Budget::heavy("Review", job, cwd))
+    })
+    .await
+    .map_err(|e| format!("run `aura pr-review`: {e}"))?;
 
     if !out.status.success() && out.stdout.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
